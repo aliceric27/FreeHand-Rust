@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `67a968330f376e5b3791e2778caf27cd908c5781` (2026-12-11, version 0.1.5) |
+| Ported from commit | `a5e3ebefb17393649549ff855551e4fd74bccadc` (2026-12-13, version 0.1.5) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 67a9683..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 67a9683 Upstream -- src/freehand/runtime`
+2. `git log --oneline a5e3ebe..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff a5e3ebe Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -100,9 +100,10 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, Esc to stop, search, rewind, copying a mouse selection | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` draws only the input and its footer, and only between turns |
-| `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
+| `@file` completion and image paths in a typed message, and the resizing of a large attached image to fit `image_max_bytes` | `inputs.py`, `attachments.py` | images still work when the model adds them to its transcript; the `image_max_bytes` setting, per connection and per model, is ported |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| In the model menu of `freehand app`: the other connections' models, favorites and recent models, and the connection and source beside each model | `web/app.js`, `server.py` | the menu lists the active connection's models by name |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | |
 | Lifecycle hooks | `hooks.py` | |
