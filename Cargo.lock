@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "freehand"
-version = "0.1.5-r1"
+version = "0.1.5-r2"
 dependencies = [
  "base64",
  "chrono",
