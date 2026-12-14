@@ -713,7 +713,8 @@ fn stalls_once(provider: &str, head: String, beat: &'static str, reply: Reply) {
 
 #[test]
 fn a_slow_reply_between_keepalives_is_not_cut() {
-    // Each part comes well within the limit (2 s); the whole reply takes longer than it.
+    // Each part comes well within the limit (4 x 300 ms = 1.2 s); the whole reply, 11 parts 150 ms apart, takes
+    // longer than it.
     let Reply::Sse(reply) =
         anthropic_reply(&["slow ", "but ", "all ", "there"].map(|t| json!({"type": "text", "text": t})), "end_turn")
     else {
@@ -722,12 +723,15 @@ fn a_slow_reply_between_keepalives_is_not_cut() {
     let parts: Vec<String> = reply.split_inclusive("\n\n").map(str::to_string).collect();
     let fake = serve(vec![Reply::Slow { parts, beat: PING }]);
     let config = json!({"model": "claude-opus-5-5", "provider": "anthropic", "api_base": fake.base,
-        "stream_idle_timeout_ms": 500});
+        "stream_idle_timeout_ms": 300});
     let (_tmp, root) = session(&fake, config, "t");
     let mut a = agent(&root);
     let began = Instant::now();
     assert_eq!(a.run().unwrap(), 0);
-    assert!(began.elapsed() > Duration::from_secs(2), "the reply has to outlast the limit for this to show anything");
+    assert!(
+        began.elapsed() > Duration::from_millis(1200),
+        "the reply has to outlast the limit for this to show anything"
+    );
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     assert!(a.meta["finish_summary"].as_str().unwrap().ends_with("there"));
 }
