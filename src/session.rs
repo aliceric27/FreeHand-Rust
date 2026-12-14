@@ -41,6 +41,7 @@ pub const USER_SETTINGS: &[&str] = &[
     "progress_updates",
     "next_question",
     "send_reasoning",
+    "image_max_bytes",
     "context_window",
     "max_output_tokens",
     "model_options",
@@ -54,6 +55,7 @@ pub const PROVIDER_SETTINGS: &[&str] = &[
     "request_extra",
     "context_window",
     "max_output_tokens",
+    "image_max_bytes",
     "model_options",
     "service_tier",
 ];
@@ -746,7 +748,7 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
             changed.insert("context_window".into(), window.unwrap_or_else(|| json!(context_window(model))));
         }
         Some(options) => {
-            for k in ["context_window", "max_output_tokens", "request_extra", "service_tier"] {
+            for k in ["context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier"] {
                 changed.insert(k.into(), defaults.get(k).cloned().unwrap_or(Value::Null));
             }
             changed.insert(
@@ -830,7 +832,9 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
         settings.get("active_connection").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!("current")),
     );
     let mut defaults = Map::new();
-    for k in ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"] {
+    let keys =
+        ["reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier"];
+    for k in keys {
         defaults.insert(k.into(), overrides.get(k).or_else(|| config.get(k)).cloned().unwrap_or(Value::Null));
     }
     config.insert("model_defaults".into(), Value::Object(defaults));
@@ -1621,6 +1625,23 @@ mod tests {
         with_home(|_| {
             save_setting("send_reasoning", json!(true)).unwrap();
             assert_eq!(new_config(Path::new("/tmp/project"), true, &Map::new())["send_reasoning"], true);
+        });
+    }
+
+    #[test]
+    fn the_image_limit_follows_the_connection_and_the_model() {
+        with_home(|_| {
+            save_setting("image_max_bytes", json!(3_000_000)).unwrap();
+            let options = json!({"small": {"image_max_bytes": 500_000}, "large": {"context_window": 200000}});
+            save_setting("model_options", options).unwrap();
+            let o: Map<String, Value> = serde_json::from_value(json!({"model": "small"})).unwrap();
+            let c = new_config(Path::new("/tmp/project"), true, &o);
+            assert_eq!(c["image_max_bytes"], 500_000);
+            let keys: Vec<&str> = c["model_defaults"].as_object().unwrap().keys().map(String::as_str).collect();
+            let order = ["reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes"];
+            assert_eq!(keys, [&order[..], &["request_extra", "service_tier"]].concat());
+            assert_eq!(c["model_defaults"]["image_max_bytes"], 3_000_000);
+            assert_eq!(model_changes(&c, "large")["image_max_bytes"], 3_000_000);
         });
     }
 
