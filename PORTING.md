@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `a5e3ebefb17393649549ff855551e4fd74bccadc` (2026-12-13, version 0.1.5) |
+| Ported from commit | `31462c92fb9125e97dcdfd32da294c522831ac06` (2026-12-15, version 0.1.5) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline a5e3ebe..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff a5e3ebe Upstream -- src/freehand/runtime`
+2. `git log --oneline 31462c9..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 31462c9 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -88,6 +88,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Local images in the transcript (a path or a `file:` URL): copied once to the session's `image-blobs/`, the same bytes in every later request | ported |
+| Anthropic prompt-cache refreshes while a command runs (`cache_keepalive_s`, `cache_keepalive_max`) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
@@ -130,3 +131,6 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
    (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.1.5"`, as in Python.
 4. The renderer removes the 8-bit terminal controls (U+0080 to U+009F) too; the Python `ui.clean` removes only the
    7-bit ones.
+5. A model request that is abandoned before the service has answered (Ctrl-C, or a prompt-cache refresh whose command
+   has ended) is given up at once, but its connection closes only at the read timeout (at most 30 s for a refresh).
+   Python closes the socket immediately.
