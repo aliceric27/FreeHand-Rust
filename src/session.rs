@@ -47,6 +47,8 @@ pub const USER_SETTINGS: &[&str] = &[
     "max_output_tokens",
     "model_options",
     "service_tier",
+    "cache_keepalive_s",
+    "cache_keepalive_max",
 ];
 pub const PROVIDER_SETTINGS: &[&str] = &[
     "model",

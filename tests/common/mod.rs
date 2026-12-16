@@ -55,9 +55,19 @@ pub enum Reply {
 
 const STREAM_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
+/// How prompt-cache keep-alives (max_tokens 0) are answered.
+pub enum Keepalive {
+    Status(u16, String),
+    /// No answer for 5 s.
+    Silent,
+}
+
 pub struct Fake {
     pub base: String,
     pub requests: Arc<Mutex<Vec<Req>>>,
+    /// Prompt-cache keep-alives are answered beside the script and collected here.
+    pub keepalives: Arc<Mutex<Vec<Req>>>,
+    pub on_keepalive: Arc<Mutex<Keepalive>>,
     /// How many stalled streams the client gave up.
     pub hung_up: Arc<AtomicUsize>,
 }
@@ -89,6 +99,10 @@ pub fn serve(replies: Vec<Reply>) -> Fake {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(vec![]));
     let seen = requests.clone();
+    let keepalives = Arc::new(Mutex::new(vec![]));
+    let pings = keepalives.clone();
+    let on_keepalive = Arc::new(Mutex::new(Keepalive::Status(200, keepalive_usage(5, 0, 995))));
+    let answer = on_keepalive.clone();
     let hung_up = Arc::new(AtomicUsize::new(0));
     let gave_up = hung_up.clone();
     std::thread::spawn(move || {
@@ -121,6 +135,21 @@ pub fn serve(replies: Vec<Reply>) -> Fake {
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if body["max_tokens"] == 0 {
+                pings.lock().unwrap().push(Req { path, headers, body });
+                match &*answer.lock().unwrap() {
+                    Keepalive::Status(code, text) => {
+                        let _ = stream.write_all(json_reply(*code, text).as_bytes());
+                    }
+                    Keepalive::Silent => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(5));
+                            drop(stream);
+                        });
+                    }
+                }
+                continue;
+            }
             seen.lock().unwrap().push(Req { path, headers, body });
             let out = match replies.next() {
                 Some(Reply::Stall { head, beat }) => {
@@ -137,18 +166,30 @@ pub fn serve(replies: Vec<Reply>) -> Fake {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: \
                     close\r\n\r\n{text}"
                 ),
-                Some(Reply::Status(code, text)) => format!(
-                    "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-                        close\r\n\r\n{text}",
-                    text.len()
-                ),
+                Some(Reply::Status(code, text)) => json_reply(code, &text),
                 None => "HTTP/1.1 500 Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
             };
             let _ = stream.write_all(out.as_bytes());
             let _ = stream.flush();
         }
     });
-    Fake { base, requests, hung_up }
+    Fake { base, requests, keepalives, on_keepalive, hung_up }
+}
+
+fn json_reply(code: u16, text: &str) -> String {
+    format!(
+        "HTTP/1.1 {code} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+            Connection: close\r\n\r\n{text}",
+        text.len()
+    )
+}
+
+/// The Messages API's answer to a request with max_tokens 0.
+pub fn keepalive_usage(input: i64, written: i64, read: i64) -> String {
+    json!({"id": "msg_k", "type": "message", "role": "assistant", "model": "m", "content": [],
+        "stop_reason": "max_tokens", "stop_sequence": null, "usage": {"input_tokens": input,
+        "cache_creation_input_tokens": written, "cache_read_input_tokens": read, "output_tokens": 0}})
+    .to_string()
 }
 
 pub fn sse(events: &[Value]) -> String {
@@ -227,9 +268,12 @@ pub fn journal_kinds(root: &Path) -> Vec<String> {
 
 /// A Messages stream whose content blocks arrive whole; tool inputs stream as one JSON delta.
 pub fn anthropic_reply(blocks: &[Value], stop: &str) -> Reply {
+    anthropic_reply_with(blocks, stop, json!({"input_tokens": 10}), 5)
+}
+
+pub fn anthropic_reply_with(blocks: &[Value], stop: &str, usage: Value, output: i64) -> Reply {
     let mut events = vec![json!({"type": "message_start", "message": {"id": "m", "type": "message",
-        "role": "assistant", "model": "deepseek-v4-pro", "content": [], "usage": {"input_tokens": 10,
-        "output_tokens": 1}}})];
+        "role": "assistant", "model": "deepseek-v4-pro", "content": [], "usage": usage}})];
     for (i, b) in blocks.iter().enumerate() {
         if b["type"] == "tool_use" {
             let mut start = b.clone();
@@ -242,7 +286,7 @@ pub fn anthropic_reply(blocks: &[Value], stop: &str) -> Reply {
         }
         events.push(json!({"type": "content_block_stop", "index": i}));
     }
-    events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}));
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": output}}));
     events.push(json!({"type": "message_stop"}));
     Reply::Sse(sse(&events))
 }

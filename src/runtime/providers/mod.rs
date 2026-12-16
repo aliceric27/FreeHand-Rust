@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const COPILOT: &str = "copilot";
 pub const RESPONSES: &str = "openai-responses";
@@ -49,6 +49,16 @@ pub enum CallError {
     /// The reply could not be parsed.
     Json(String),
     Cancelled,
+}
+
+impl From<PostError> for CallError {
+    fn from(e: PostError) -> Self {
+        match e {
+            PostError::Status { status, body, retry_after } => CallError::Http { status, body, retry_after },
+            PostError::Net(n) => CallError::Net(n),
+            PostError::Cancelled => CallError::Cancelled,
+        }
+    }
 }
 
 impl CallError {
@@ -85,6 +95,27 @@ pub struct Request<'a> {
     pub request_ends: &'a mut Vec<usize>,
     /// openai-chat: a service that refused stream_options gets none for the rest of the session.
     pub no_stream_options: &'a mut bool,
+    /// anthropic: the request to repeat when the cache is to be kept warm.
+    pub cache: &'a mut PromptCache,
+}
+
+/// The last request whose prompt the service cached, exactly as it was sent: the transcript can change after the call,
+/// and a different prefix would pay for a new write.
+#[derive(Debug, Clone)]
+pub struct CachedRequest {
+    pub body: Map<String, Value>,
+    /// When it (or its last refresh) began: generation time counts against the cache lifetime.
+    pub started: Instant,
+    /// Tokens the cache holds for it.
+    pub tokens: i64,
+}
+
+/// What the agent needs to keep a prompt cache alive while a command runs.
+#[derive(Debug, Default)]
+pub struct PromptCache {
+    pub last: Option<CachedRequest>,
+    /// The service refused a refresh: none for the rest of the session.
+    pub off: bool,
 }
 
 /// What a provider needs from the agent while a call runs.
@@ -129,6 +160,17 @@ pub trait Provider: Send + Sync {
         kind: &str,
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError>;
+    /// Read the cache of `body` (a `CachedRequest`) again without generating a reply; the usage it reports.
+    fn keepalive(
+        &self,
+        _cfg: &Map<String, Value>,
+        _token: &str,
+        _body: &Map<String, Value>,
+        _idle: Duration,
+        _cancel: Arc<AtomicBool>,
+    ) -> Result<Value, CallError> {
+        Err(CallError::Json("this API has no prompt cache to keep warm".into()))
+    }
 }
 
 pub fn get(name: Option<&str>) -> Result<Arc<dyn Provider>, String> {
@@ -365,14 +407,7 @@ pub fn post(
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
         headers.push(("User-Agent".into(), format!("freehand/{}", super::agent::VERSION)));
     }
-    let mut resp = match http::post_streamed(url, &headers, raw, hooks.idle_timeout(), hooks.cancel_flag()) {
-        Ok(r) => r,
-        Err(PostError::Status { status, body, retry_after }) => {
-            return Err(CallError::Http { status, body, retry_after })
-        }
-        Err(PostError::Net(n)) => return Err(CallError::Net(n)),
-        Err(PostError::Cancelled) => return Err(CallError::Cancelled),
-    };
+    let mut resp = http::post_streamed(url, &headers, raw, hooks.idle_timeout(), hooks.cancel_flag())?;
     hooks.started();
     let ctype = resp.content_type.to_lowercase();
     let wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);

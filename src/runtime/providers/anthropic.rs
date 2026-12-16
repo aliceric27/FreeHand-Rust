@@ -6,10 +6,11 @@
 //! the same request to /v1/messages and assembles the streamed message the way the SDK does.
 
 use super::{
-    data_url, deployment, post, with_header_retry, Answer, Call, CallError, Hooks, Provider, Request, Sse,
-    IMAGE_REMOVED,
+    data_url, deployment, post, read_failure, with_header_retry, Answer, CachedRequest, Call, CallError, Hooks,
+    Provider, Request, Sse, IMAGE_REMOVED,
 };
 use crate::runtime::calltrace::mark_cache_points;
+use crate::runtime::http;
 use crate::runtime::imagefiles;
 use crate::runtime::images::image_mime;
 use crate::util::truthy;
@@ -18,7 +19,9 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 pub struct Anthropic;
 
@@ -72,6 +75,28 @@ fn role(v: &Value) -> &str {
 }
 
 impl Anthropic {
+    /// The address and headers of a Messages request.
+    fn endpoint(cfg: &Map<String, Value>, token: &str, accept: &str) -> (String, Vec<(String, String)>) {
+        let base = cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty());
+        let url = format!("{}/v1/messages", base.unwrap_or(Anthropic.api_base()).trim_end_matches('/'));
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Accept", accept),
+            ("x-api-key", token),
+            ("anthropic-version", API_VERSION),
+        ];
+        (url, headers.map(|(k, v)| (k.to_string(), v.to_string())).to_vec())
+    }
+
+    /// A message's usage in the Responses API's terms.
+    fn usage(data: &Value) -> Value {
+        let int = |k: &str| data["usage"].get(k).and_then(Value::as_i64).unwrap_or(0);
+        let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
+        json!({"input_tokens": int("input_tokens") + read + written,
+            "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+            "output_tokens": int("output_tokens"), "output_tokens_details": {"reasoning_tokens": 0}})
+    }
+
     /// Check the source schema, not the payload: existing API-native images keep their bytes and URLs.
     pub fn valid_image_source(source: &Value) -> bool {
         let Some(s) = source.as_object() else { return false };
@@ -667,15 +692,10 @@ impl Provider for Anthropic {
         if !points.is_empty() {
             wire.insert("messages".into(), Value::Array(mark_cache_points(&messages, &points)));
         }
+        let cached = wire.clone();
         wire.insert("stream".into(), json!(true));
-        let base = req.cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(self.api_base());
-        let url = format!("{}/v1/messages", base.trim_end_matches('/'));
-        let headers = vec![
-            ("Content-Type".to_string(), "application/json".to_string()),
-            ("Accept".to_string(), "text/event-stream".to_string()),
-            ("x-api-key".to_string(), token.to_string()),
-            ("anthropic-version".to_string(), API_VERSION.to_string()),
-        ];
+        let (url, headers) = Anthropic::endpoint(req.cfg, token, "text/event-stream");
+        let started = Instant::now(); // generation time counts against the cache lifetime
         let data = match post(hooks, &url, &headers, &wire)? {
             Answer::Stream(mut s) => {
                 let ra = s.retry_after;
@@ -699,9 +719,15 @@ impl Provider for Anthropic {
         req.request_ends.push(messages.len());
         let excess = req.request_ends.len().saturating_sub(3);
         req.request_ends.drain(..excess);
-        let u = data.get("usage").cloned().unwrap_or(json!({}));
-        let int = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
-        let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
+        let usage = Anthropic::usage(&data);
+        req.cache.last = None;
+        if stop == "tool_use" && truthy(req.cfg.get("cache_keepalive_s")) && !req.cache.off {
+            let held = &usage["input_tokens_details"];
+            let tokens = ["cached_tokens", "cache_write_tokens"].iter().filter_map(|k| held[k].as_i64()).sum();
+            if tokens != 0 {
+                req.cache.last = Some(CachedRequest { body: cached, started, tokens });
+            }
+        }
         let mut details = json!({"reason": stop});
         if truthy(data.get("stop_details")) {
             details["stop_details"] = data["stop_details"].clone();
@@ -718,11 +744,30 @@ impl Provider for Anthropic {
                 data.get("stop_details").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!({"type": "refusal"}))
             } else { Value::Null },
             "input_transformations": data.get("input_transformations").cloned().unwrap_or(Value::Null),
-            "usage": {"input_tokens": int("input_tokens") + read + written,
-                      "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                      "output_tokens": int("output_tokens"),
-                      "output_tokens_details": {"reasoning_tokens": 0}},
+            "usage": usage,
         }))
+    }
+
+    /// The zero-output Messages API is not streamed. Never fall back to generating a reply.
+    fn keepalive(
+        &self,
+        cfg: &Map<String, Value>,
+        token: &str,
+        body: &Map<String, Value>,
+        idle: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Value, CallError> {
+        let mut body = body.clone();
+        body.insert("max_tokens".into(), json!(0));
+        let raw = crate::pyjson::dumps(&Value::Object(body)).into_bytes();
+        let (url, headers) = Anthropic::endpoint(cfg, token, "application/json");
+        let mut resp = http::post_streamed(&url, &headers, raw, idle.min(Duration::from_secs(30)), cancel)?;
+        let answer = resp.read_all().map_err(read_failure)?;
+        let data: Value = serde_json::from_slice(&answer).map_err(|e| CallError::Json(e.to_string()))?;
+        if !data.get("usage").is_some_and(Value::is_object) {
+            return Err(CallError::Json("the reply reports no usage".into()));
+        }
+        Ok(Anthropic::usage(&data))
     }
 }
 
@@ -806,6 +851,7 @@ mod tests {
             home: Path::new("/nonexistent"),
             request_ends: &mut ends,
             no_stream_options: &mut nso,
+            cache: &mut Default::default(),
         };
         let sent = Anthropic::params(&req)["messages"].as_array().unwrap().clone();
         let sizes: Vec<usize> = sent.iter().map(|m| m["content"].as_array().unwrap().len()).collect();
@@ -846,6 +892,7 @@ mod tests {
             home: Path::new("/nonexistent"),
             request_ends: &mut ends,
             no_stream_options: &mut nso,
+            cache: &mut Default::default(),
         };
         let p = Anthropic::params(&req);
         assert_eq!(p["messages"][1]["role"], "user");

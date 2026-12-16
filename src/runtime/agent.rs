@@ -22,7 +22,7 @@ use super::imagefiles;
 use super::images;
 use super::pricing::{self, base_model, LONG_CONTEXT_ABOVE};
 use super::progress;
-use super::providers::{self, Call, CallError, Hooks, Provider, Request};
+use super::providers::{self, Call, CallError, Hooks, PromptCache, Provider, Request};
 use super::shellenv;
 use crate::pyjson;
 use crate::util::{self, float, round, sha_hex, truthy, FileLock};
@@ -33,8 +33,9 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,6 +111,8 @@ pub fn default_config() -> Map<String, Value> {
         "compaction": compaction::defaults(),
         "workdir": "/app",
         "bash_timeout_s": 120,
+        "cache_keepalive_s": 240,
+        "cache_keepalive_max": null,
         "tool_output_max_chars": 40000,
         "image_max_bytes": 4000000,
         "status_line": true,
@@ -149,6 +152,11 @@ pub fn default_config() -> Map<String, Value> {
                 turns)",
             "workdir": "cwd of bash and the base for relative paths",
             "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+            "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after \
+                the last request began, so that a wait longer than the cache's five-minute lifetime does not make the \
+                next call write the whole context again; null or 0 = never",
+            "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the \
+                context again at the model's prices",
             "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; the \
                 full text is saved under log/outputs/",
             "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -549,6 +557,68 @@ pub struct Agent {
     response_started: bool,
     retry_waited: f64,
     no_stream_options: bool,
+    cache: PromptCache,
+}
+
+/// What a command's wait ended with.
+enum Waited {
+    Exited(ExitStatus),
+    TimedOut(ExitStatus),
+    Cancelled,
+}
+
+/// How long a service keeps a prompt cache that is not read.
+const CACHE_LIFETIME: Duration = Duration::from_secs(300);
+
+/// The usage a refresh reports, or the HTTP status of its failure (None: no answer).
+type Refreshed = Result<Value, Option<u16>>;
+
+/// The prompt-cache refreshes of one command: when the next is due, and when another would no longer save money.
+struct Refresher {
+    interval: Duration,
+    /// What one refresh costs.
+    read_cost: f64,
+    /// The session's cost at which the refreshes have used up what they save.
+    stop_at: f64,
+    budget: Option<f64>,
+    left: i64,
+    /// The refresh under way: its stop flag, and where its result comes.
+    running: Option<(Arc<AtomicBool>, Receiver<Refreshed>)>,
+}
+
+impl Refresher {
+    /// Whether to refresh now, `age` after the cached request began and with `cost` spent so far. Once the answer is
+    /// no for another reason than the time, it stays no.
+    fn due(&mut self, age: Duration, cost: f64) -> bool {
+        if self.left <= 0 || age < self.interval {
+            return false;
+        }
+        let after = cost + self.read_cost;
+        if after >= self.stop_at || self.budget.is_some_and(|b| after > b) || age >= CACHE_LIFETIME {
+            // the last: already expired, so refreshing would buy another write
+            self.left = 0;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+/// What a call's usage adds to the session's totals.
+struct Charge {
+    input: i64,
+    cached: i64,
+    written: i64,
+    output: i64,
+    reasoning: i64,
+    /// None when the model's price is not known.
+    cost: Option<f64>,
+}
+
+impl Charge {
+    fn cost_json(&self) -> Value {
+        self.cost.map_or(Value::Null, |c| float(round(c, 6)))
+    }
 }
 
 fn ival(m: &Map<String, Value>, k: &str) -> i64 {
@@ -692,6 +762,7 @@ impl Agent {
             response_started: false,
             retry_waited: 0.0,
             no_stream_options: false,
+            cache: PromptCache::default(),
         })
     }
 
@@ -832,6 +903,7 @@ impl Agent {
         self.provider = new_provider;
         self.load_prompt();
         self.request_ends.clear();
+        self.cache = PromptCache::default();
         self.edited_pending = false;
         if before > 0 {
             self.notes.push(format!(
@@ -1159,14 +1231,18 @@ each got an error result. Re-run them if still needed."
         }
     }
 
+    fn idle_timeout(&self) -> Duration {
+        let ms = self.cfg.get("stream_idle_timeout_ms").and_then(Value::as_f64).unwrap_or(300000.0);
+        Duration::from_secs_f64((ms / 1000.0).max(0.001))
+    }
+
     fn send_once(&mut self, token: Option<&str>, kind: &str) -> Result<Value, CallError> {
         let t1 = Instant::now();
         self.req = None;
         self.summary.clear();
         self.pending_summaries.clear();
         self.response_started = false;
-        let idle_ms = self.cfg.get("stream_idle_timeout_ms").and_then(Value::as_f64).unwrap_or(300000.0);
-        let idle = Duration::from_secs_f64((idle_ms / 1000.0).max(0.001));
+        let idle = self.idle_timeout();
         let tools = if self.summary_input.is_some() { vec![] } else { self.tools() };
         let provider = self.provider.clone();
         let session_id = self.meta.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1186,6 +1262,7 @@ each got an error result. Re-run them if still needed."
                 response_started,
                 request_ends,
                 no_stream_options,
+                cache,
                 summary_input,
                 compacting,
                 shared,
@@ -1213,6 +1290,7 @@ each got an error result. Re-run them if still needed."
                     home: &home,
                     request_ends: &mut summary_ends,
                     no_stream_options,
+                    cache,
                 },
                 None => Request {
                     cfg,
@@ -1223,6 +1301,7 @@ each got an error result. Re-run them if still needed."
                     home: &home,
                     request_ends,
                     no_stream_options,
+                    cache,
                 },
             };
             provider.send(&mut request, token, kind, &mut hooks)
@@ -1559,55 +1638,68 @@ because waiting does not start a server"),
         Err(CallFail::Model(self.gave_up(last, false)))
     }
 
-    pub fn account(&mut self, resp: &Value) {
-        let u = resp.get("usage").cloned().unwrap_or(json!({}));
-        let int = |v: Option<&Value>| v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64))).unwrap_or(0);
-        let inp = int(u.get("input_tokens"));
-        let cached = int(u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")));
-        let written = int(u.get("input_tokens_details").and_then(|d| d.get("cache_write_tokens")));
-        let out = int(u.get("output_tokens"));
-        let reasoning = int(u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")));
-        let priced = self.model();
-        let pr: Option<Value> = self
+    /// The price per token of a request with `input` tokens, or None when the model's price is not known.
+    fn rates(&self, input: i64) -> Option<Value> {
+        let model = self.model();
+        let pr = self
             .cfg
             .get("pricing_per_token")
             .filter(|p| truthy(Some(p)))
             .cloned()
-            .or_else(|| pricing::lookup(&base_model(&priced)).cloned())
-            .or_else(|| pricing::cached_pricing(&priced));
-        let (cost, has_cost) = if let Some(pr) = pr {
-            let above = pr.get("long_above").and_then(Value::as_i64).filter(|a| *a != 0).unwrap_or(LONG_CONTEXT_ABOVE);
-            let rate = if truthy(pr.get("long")) && inp > above { pr["long"].clone() } else { pr.clone() };
-            let r = |k: &str| rate.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-            let plain = (inp - cached - written).max(0); // input tokens neither read from nor written to the cache
-            let write_rate = rate.get("cache_write").and_then(Value::as_f64).unwrap_or_else(|| r("input"));
-            (
-                plain as f64 * r("input")
-                    + cached as f64 * r("cached_input")
-                    + written as f64 * write_rate
-                    + out as f64 * r("output"),
-                true,
-            )
-        } else if let Some(c) = u.get("cost_usd").and_then(Value::as_f64) {
-            (c, true)
-        } else {
-            self.meta.insert("cost_known".into(), json!(false));
-            (0.0, false)
+            .or_else(|| pricing::lookup(&base_model(&model)).cloned())
+            .or_else(|| pricing::cached_pricing(&model))?;
+        let above = pr.get("long_above").and_then(Value::as_i64).filter(|a| *a != 0).unwrap_or(LONG_CONTEXT_ABOVE);
+        Some(if truthy(pr.get("long")) && input > above { pr["long"].clone() } else { pr })
+    }
+
+    /// Add a call's usage to the session's totals.
+    fn charge(&mut self, u: &Value) -> Charge {
+        let int = |v: Option<&Value>| v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64))).unwrap_or(0);
+        let input = int(u.get("input_tokens"));
+        let cached = int(u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")));
+        let written = int(u.get("input_tokens_details").and_then(|d| d.get("cache_write_tokens")));
+        let output = int(u.get("output_tokens"));
+        let reasoning = int(u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")));
+        let cost = match self.rates(input) {
+            Some(rate) => {
+                let r = |k: &str| rate.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                let plain = (input - cached - written).max(0); // neither read from nor written to the cache
+                let write_rate = rate.get("cache_write").and_then(Value::as_f64).unwrap_or_else(|| r("input"));
+                Some(
+                    plain as f64 * r("input")
+                        + cached as f64 * r("cached_input")
+                        + written as f64 * write_rate
+                        + output as f64 * r("output"),
+                )
+            }
+            None => u.get("cost_usd").and_then(Value::as_f64),
         };
         let m = &mut self.meta;
-        let add = |m: &mut Map<String, Value>, k: &str, n: i64| {
+        if cost.is_none() {
+            m.insert("cost_known".into(), json!(false));
+        }
+        for (k, n) in [
+            ("input_tokens", input),
+            ("cached_tokens", cached),
+            ("cache_write_tokens", written),
+            ("output_tokens", output),
+            ("reasoning_tokens", reasoning),
+        ] {
             let v = ival(m, k) + n;
             m.insert(k.into(), json!(v));
-        };
-        add(m, "model_calls", 1);
-        add(m, "input_tokens", inp);
-        add(m, "cached_tokens", cached);
-        add(m, "cache_write_tokens", written);
-        add(m, "output_tokens", out);
-        add(m, "reasoning_tokens", reasoning);
-        let total = round(fval(m, "cost_usd") + cost, 6);
+        }
+        let total = round(fval(m, "cost_usd") + cost.unwrap_or(0.0), 6);
         m.insert("cost_usd".into(), float(total));
-        m.insert("last_context_tokens".into(), json!(inp));
+        Charge { input, cached, written, output, reasoning, cost }
+    }
+
+    pub fn account(&mut self, resp: &Value) {
+        let priced = self.model();
+        let c = self.charge(resp.get("usage").unwrap_or(&Value::Null));
+        let m = &mut self.meta;
+        let calls = ival(m, "model_calls") + 1;
+        m.insert("model_calls".into(), json!(calls));
+        m.insert("last_context_tokens".into(), json!(c.input));
         let latency = resp.get("_latency_s").and_then(Value::as_f64).unwrap_or(0.0);
         let lat = round(fval(m, "model_latency_s") + latency, 1);
         m.insert("model_latency_s".into(), float(lat));
@@ -1617,12 +1709,32 @@ because waiting does not start a server"),
         if self.compacting {
             rec.insert("purpose".into(), json!("compaction"));
         }
-        rec.extend(obj(json!({"status": resp.get("status").cloned().unwrap_or(Value::Null), "input_tokens": inp,
-            "cached_tokens": cached, "cache_write_tokens": written, "output_tokens": out, "reasoning_tokens": reasoning,
-            "cost_usd": if has_cost { float(round(cost, 6)) } else { Value::Null },
+        rec.extend(obj(json!({"status": resp.get("status").cloned().unwrap_or(Value::Null), "input_tokens": c.input,
+            "cached_tokens": c.cached, "cache_write_tokens": c.written, "output_tokens": c.output,
+            "reasoning_tokens": c.reasoning, "cost_usd": c.cost_json(),
             "latency_s": float(round(latency, 1)),
                 "incomplete": resp.get("incomplete_details").cloned().unwrap_or(Value::Null)})));
         self.journal("model_call", Value::Object(rec));
+    }
+
+    /// Count a refresh of the prompt cache. It is paid for, but it is no model call and leaves the context as it was.
+    fn account_keepalive(&mut self, usage: &Value) {
+        let c = self.charge(usage);
+        // Even a partial rewrite can cost more than many reads. Don't pay for another one.
+        let held = self.cache.last.as_ref().map_or(0, |l| l.tokens);
+        let hit = c.cached >= held && c.written == 0 && c.output == 0;
+        if !hit {
+            self.cache.last = None;
+        }
+        let n = ival(&self.meta, "cache_keepalives") + 1;
+        self.meta.insert("cache_keepalives".into(), json!(n));
+        let spent = round(fval(&self.meta, "cache_keepalive_cost_usd") + c.cost.unwrap_or(0.0), 6);
+        self.meta.insert("cache_keepalive_cost_usd".into(), float(spent));
+        self.journal(
+            "cache_keepalive",
+            json!({"ok": true, "hit": hit, "input_tokens": c.input, "cached_tokens": c.cached,
+                "cache_write_tokens": c.written, "output_tokens": c.output, "cost_usd": c.cost_json()}),
+        );
     }
 
     fn compaction_event(&mut self, kind: &str, fields: Value) {
@@ -1876,30 +1988,10 @@ because waiting does not start a server"),
             });
         }
         let mut child = command.spawn()?;
-        let pid = child.id() as i32;
-        let kill = || {
-            // SAFETY: signalling the process group this command leads.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-            }
-        };
-        let deadline = Instant::now() + Duration::from_secs(timeout as u64);
-        let mut killed = false;
-        let status = loop {
-            if let Some(st) = child.try_wait()? {
-                break st;
-            }
-            if self.shared.is_cancelled() {
-                kill();
-                let _ = child.wait();
-                return Err(TurnError::Cancelled); // the turn ends, the output is not shown to the model
-            }
-            if Instant::now() >= deadline {
-                killed = true;
-                kill();
-                break child.wait()?;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let (status, killed) = match self.wait_command(&mut child, Duration::from_secs(timeout as u64))? {
+            Waited::Exited(status) => (status, false),
+            Waited::TimedOut(status) => (status, true),
+            Waited::Cancelled => return Err(TurnError::Cancelled), // the output is not shown to the model
         };
         use std::os::unix::process::ExitStatusExt;
         let rc: i64 = status.code().map(i64::from).or_else(|| status.signal().map(|s| -(s as i64))).unwrap_or(-1);
@@ -1938,6 +2030,124 @@ because waiting does not start a server"),
         let tail =
             if killed { format!("[killed after {timeout}s timeout]") } else { format!("[exit {rc}, {dur:.1}s]") };
         Ok(if shown.trim().is_empty() { tail } else { format!("{}\n{tail}", shown.trim_end_matches('\n')) })
+    }
+
+    /// Wait for a command, keeping the prompt cache warm meanwhile. A cancel or the timeout kills its process group.
+    fn wait_command(&mut self, child: &mut Child, timeout: Duration) -> std::io::Result<Waited> {
+        let deadline = Instant::now() + timeout;
+        let group = child.id() as i32;
+        let kill = || {
+            // SAFETY: signalling the process group this command leads.
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        };
+        let mut refresher = self.refresher();
+        let ended = loop {
+            if let Some(status) = child.try_wait()? {
+                break Waited::Exited(status);
+            }
+            if self.shared.is_cancelled() {
+                kill();
+                let _ = child.wait();
+                break Waited::Cancelled;
+            }
+            if Instant::now() >= deadline {
+                kill();
+                break Waited::TimedOut(child.wait()?);
+            }
+            if let Some(r) = refresher.as_mut() {
+                self.keep_cache_warm(r);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if let Some(mut r) = refresher {
+            self.take_refresh(&mut r); // one that has just finished is paid for
+            if let Some((stop, _)) = r.running {
+                stop.store(true, Ordering::SeqCst);
+                self.cache.last = None;
+            }
+        }
+        Ok(ended)
+    }
+
+    /// The refreshes a command that starts now may make, or None when none can save money.
+    fn refresher(&self) -> Option<Refresher> {
+        let last = self.cache.last.as_ref()?;
+        let interval = self.cfg.get("cache_keepalive_s").and_then(Value::as_f64)?;
+        if !(interval > 0.0 && interval < CACHE_LIFETIME.as_secs_f64()) {
+            return None;
+        }
+        let rates = self.rates(ival(&self.meta, "last_context_tokens"))?;
+        let read = rates.get("cached_input").and_then(Value::as_f64).unwrap_or(0.0);
+        let write = rates.get("cache_write").or_else(|| rates.get("input")).and_then(Value::as_f64).unwrap_or(0.0);
+        if !(0.0 < read && read < write) {
+            return None;
+        }
+        Some(Refresher {
+            interval: Duration::from_secs_f64(interval),
+            read_cost: last.tokens as f64 * read,
+            // A refresh is only useful while its cost is less than the write it can save.
+            stop_at: fval(&self.meta, "cost_usd") + last.tokens as f64 * (write - read),
+            budget: self.cfg.get("max_cost_usd").and_then(Value::as_f64).filter(|b| *b != 0.0),
+            left: self.cfg.get("cache_keepalive_max").and_then(Value::as_i64).unwrap_or(200),
+            running: None,
+        })
+    }
+
+    /// Take up the result of a refresh that has finished, and start the next one when it is due. Never waits: a
+    /// stalled request must not delay killing the process.
+    fn keep_cache_warm(&mut self, r: &mut Refresher) {
+        self.take_refresh(r);
+        let cost = fval(&self.meta, "cost_usd");
+        let Some(last) = self.cache.last.as_mut().filter(|l| r.running.is_none() && r.due(l.started.elapsed(), cost))
+        else {
+            return;
+        };
+        last.started = Instant::now();
+        let body = last.body.clone();
+        let Ok((Some(token), _)) = self.credentials(false) else {
+            return self.refreshed(Err(None));
+        };
+        let (provider, cfg, idle) = (self.provider.clone(), self.cfg.clone(), self.idle_timeout());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, (tx, rx)) = (stop.clone(), mpsc::channel());
+        let worker = std::thread::Builder::new().name("freehand-keepalive".into()).spawn(move || {
+            // Not the provider's error body: it is not to be logged, and it must not fail the command.
+            let usage = provider.keepalive(&cfg, &token, &body, idle, stopped).map_err(|e| match e {
+                CallError::Http { status, .. } => Some(status),
+                _ => None,
+            });
+            let _ = tx.send(usage);
+        });
+        match worker {
+            Ok(_) => r.running = Some((stop, rx)),
+            Err(e) => {
+                self.cache.last = None;
+                self.log(&format!("prompt cache keep-alive failed ({:?})", e.kind()));
+            }
+        }
+    }
+
+    fn take_refresh(&mut self, r: &mut Refresher) {
+        let result = match r.running.as_ref().map(|(_, rx)| rx.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Err(TryRecvError::Disconnected)) => Err(None),
+            Some(Ok(result)) => result,
+        };
+        r.running = None;
+        self.refreshed(result);
+    }
+
+    fn refreshed(&mut self, result: Refreshed) {
+        match result {
+            Ok(usage) => self.account_keepalive(&usage),
+            Err(status) => {
+                self.cache.last = None;
+                self.cache.off = matches!(status, Some(400 | 404 | 422));
+                self.journal("cache_keepalive", json!({"ok": false, "status": status}));
+            }
+        }
     }
 
     /// Advisory lock per session directory so two processes (CLI and another interface) cannot corrupt one session.
@@ -2576,6 +2786,28 @@ mod tests {
         assert!(refused_here(&NetError::Refused("x".into()), "http://[::1]:4000/v1"));
         assert!(!refused_here(&NetError::Refused("x".into()), "https://api.openai.com/v1"));
         assert!(!refused_here(&NetError::Timeout("x".into()), "http://localhost"));
+    }
+
+    #[test]
+    fn a_refresh_is_due_only_while_the_cache_lives_and_it_saves_money() {
+        let refresher = |left| Refresher {
+            interval: Duration::from_secs(240),
+            read_cost: 1.0,
+            stop_at: 10.0,
+            budget: Some(8.0),
+            left,
+            running: None,
+        };
+        let secs = Duration::from_secs;
+        let mut r = refresher(2);
+        assert!(!r.due(secs(239), 0.0), "not yet");
+        assert!(r.due(secs(240), 0.0) && r.due(secs(299), 7.0));
+        assert!(!r.due(secs(240), 0.0), "cache_keepalive_max");
+        for (age, cost, budget) in [(300, 0.0, Some(8.0)), (240, 7.5, Some(8.0)), (240, 9.0, None)] {
+            let mut r = Refresher { budget, ..refresher(5) };
+            assert!(!r.due(secs(age), cost), "{age} s, ${cost}");
+            assert!(!r.due(secs(240), 0.0), "it does not start again");
+        }
     }
 
     #[test]
