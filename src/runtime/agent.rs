@@ -18,6 +18,7 @@ use super::auth::{self, AuthError};
 use super::calltrace::{trace_dir, Trace};
 use super::compaction;
 use super::http::NetError;
+use super::imagefiles;
 use super::images;
 use super::pricing::{self, base_model, LONG_CONTEXT_ABOVE};
 use super::progress;
@@ -819,7 +820,8 @@ impl Agent {
     pub fn switch_api(&mut self, model: &str, provider: &str, settings: Map<String, Value>) -> Result<(), String> {
         self.load_transcript_if_edited("between turns");
         let old = self.provider.name();
-        let items = providers::convert::convert(&self.items, old, provider)
+        let frozen = self.frozen_images();
+        let items = providers::convert::convert(frozen.as_deref().unwrap_or(&self.items), old, provider)
             .ok_or_else(|| format!("a session cannot move from {old} to {provider}; start a new one with /new"))?;
         let new_provider = providers::get(Some(provider))?;
         let (before, previous) = (self.items.len(), self.model());
@@ -911,7 +913,20 @@ each got an error result. Re-run them if still needed."
         ))
     }
 
+    /// The transcript with its local images copied into the session, or None when there is nothing to copy.
+    fn frozen_images(&self) -> Option<Vec<Value>> {
+        // A start that failed on an unknown provider leaves another API's transcript here: keep its image format.
+        let named = self.cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES);
+        if named != self.provider.name() {
+            return None;
+        }
+        imagefiles::capture(&self.items, named, &self.cfg, &self.h)
+    }
+
     pub fn save_transcript(&mut self, good: bool) -> std::io::Result<()> {
+        if let Some(items) = self.frozen_images() {
+            self.items = items;
+        }
         self.meta.insert("transcript_edit_pending".into(), json!(self.edited_pending));
         let raw = util::write_json(&self.h.join("transcript.json"), &json!({"items": self.items}))?;
         self.saved_bytes = raw.len();
@@ -1155,6 +1170,7 @@ each got an error result. Re-run them if still needed."
         let tools = if self.summary_input.is_some() { vec![] } else { self.tools() };
         let provider = self.provider.clone();
         let session_id = self.meta.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let home = self.h.clone();
         let turn = ival(&self.meta, "turn");
         let mut summary_ends: Vec<usize> = vec![];
         let result = {
@@ -1194,6 +1210,7 @@ each got an error result. Re-run them if still needed."
                     items: &s.items,
                     tools: &tools,
                     session_id: &session_id,
+                    home: &home,
                     request_ends: &mut summary_ends,
                     no_stream_options,
                 },
@@ -1203,6 +1220,7 @@ each got an error result. Re-run them if still needed."
                     items,
                     tools: &tools,
                     session_id: &session_id,
+                    home: &home,
                     request_ends,
                     no_stream_options,
                 },
@@ -2162,6 +2180,11 @@ because waiting does not start a server"),
             }
             self.check_cancel()?;
             self.load_transcript_if_edited("before the call");
+            // Older histories and offline edits may still refer to local files. Freeze them before the first send.
+            if let Some(items) = self.frozen_images() {
+                self.items = items;
+                self.save_transcript(true)?;
+            }
             self.flush_notes();
             for (text, images) in self.shared.take_pending() {
                 let mut parts = vec![json!({"type": "input_text", "text": text})];

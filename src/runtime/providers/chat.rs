@@ -7,6 +7,7 @@ use super::{
     Provider, Request, Sse, IMAGE_REMOVED,
 };
 use crate::pyjson;
+use crate::runtime::imagefiles;
 use crate::util::truthy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -386,7 +387,7 @@ impl Chat {
         let mistral = host.ends_with("mistral.ai") || starts_any(&slug, MISTRAL_MODELS);
         let mut id_map = HashMap::new();
         let mut messages = vec![json!({"role": "system", "content": req.prompt})];
-        for it in normalize_parts(req.items) {
+        for it in normalize_parts(&imagefiles::outgoing(req.items, self.name(), req.home)) {
             let role = it.get("role").and_then(Value::as_str).unwrap_or("").to_string();
             if role == "assistant" {
                 let mut m = it.as_object().cloned().unwrap_or_default();

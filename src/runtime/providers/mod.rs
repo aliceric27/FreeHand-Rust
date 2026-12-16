@@ -13,6 +13,7 @@ pub mod responses;
 use super::http::{self, NetError, PostError, ReadError, Streamed};
 use crate::pyjson;
 use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,6 +79,8 @@ pub struct Request<'a> {
     pub items: &'a [Value],
     pub tools: &'a [Value],
     pub session_id: &'a str,
+    /// The session directory, which holds the snapshots of the transcript's local images.
+    pub home: &'a Path,
     /// Message counts of the last requests, for Claude's cache breakpoints; the provider appends this one's.
     pub request_ends: &'a mut Vec<usize>,
     /// openai-chat: a service that refused stream_options gets none for the rest of the session.

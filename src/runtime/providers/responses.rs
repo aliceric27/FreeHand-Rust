@@ -8,6 +8,7 @@ use super::{
     Sse, IMAGE_REMOVED,
 };
 use crate::pyjson;
+use crate::runtime::imagefiles;
 use crate::util::truthy;
 use serde_json::{json, Map, Value};
 
@@ -62,7 +63,7 @@ impl Responses {
         let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
         body.insert("model".into(), json!(deployment(model, cfg.get("accounts"))));
         body.insert("instructions".into(), json!(req.prompt));
-        body.insert("input".into(), Value::Array(sendable(req.items)));
+        body.insert("input".into(), Value::Array(sendable(&imagefiles::outgoing(req.items, self.name(), req.home))));
         body.insert("tools".into(), Value::Array(req.tools.to_vec()));
         body.insert(
             "parallel_tool_calls".into(),

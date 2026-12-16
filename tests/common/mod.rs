@@ -2,6 +2,7 @@
 //! replies (server-sent event streams or error statuses). No real API is called.
 #![allow(dead_code)]
 
+use freehand::runtime::agent::Agent;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -178,4 +179,70 @@ pub fn responses_text(text: &str) -> Reply {
         json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6.1-sol",
             "usage": usage()}}),
     ]))
+}
+
+pub fn chat_text(text: &str) -> Reply {
+    let chunk = json!({"model": "m", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]});
+    Reply::Sse(sse(&[chunk]) + "data: [DONE]\n\n")
+}
+
+/// A session directory with the given config (api_base, key variable and workdir filled in).
+pub fn session(fake: &Fake, mut config: Value, task: &str) -> (tempfile::TempDir, PathBuf) {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("session");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let base =
+        config.get("api_base").and_then(Value::as_str).map(|s| s.to_string()).unwrap_or(format!("{}/v1", fake.base));
+    config["api_base"] = json!(base);
+    config["api_key_env"] = json!(KEY_ENV);
+    config["workdir"] = json!(work.to_string_lossy());
+    config["reasoning_effort"] = json!("low");
+    std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(root.join("prompt.md"), "You are a test agent.\n").unwrap();
+    std::fs::write(root.join("task.md"), task).unwrap();
+    (tmp, root)
+}
+
+pub fn agent(root: &Path) -> Agent {
+    let mut a = Agent::new(root).unwrap();
+    a.log_to_stderr = false;
+    a
+}
+
+pub fn transcript(root: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(root.join("transcript.json")).unwrap()).unwrap();
+    v["items"].as_array().unwrap().clone()
+}
+
+pub fn journal_kinds(root: &Path) -> Vec<String> {
+    std::fs::read_to_string(root.join("log/journal.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A Messages stream whose content blocks arrive whole; tool inputs stream as one JSON delta.
+pub fn anthropic_reply(blocks: &[Value], stop: &str) -> Reply {
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "m", "type": "message",
+        "role": "assistant", "model": "deepseek-v4-pro", "content": [], "usage": {"input_tokens": 10,
+        "output_tokens": 1}}})];
+    for (i, b) in blocks.iter().enumerate() {
+        if b["type"] == "tool_use" {
+            let mut start = b.clone();
+            start["input"] = json!({});
+            events.push(json!({"type": "content_block_start", "index": i, "content_block": start}));
+            events.push(json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta",
+                "partial_json": b["input"].to_string()}}));
+        } else {
+            events.push(json!({"type": "content_block_start", "index": i, "content_block": b}));
+        }
+        events.push(json!({"type": "content_block_stop", "index": i}));
+    }
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}));
+    events.push(json!({"type": "message_stop"}));
+    Reply::Sse(sse(&events))
 }

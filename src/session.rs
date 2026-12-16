@@ -8,6 +8,7 @@ use crate::pyjson;
 use crate::render::{edit_note, viewed_note};
 use crate::runtime::agent::{default_config, plan_signs, Agent};
 use crate::runtime::auth;
+use crate::runtime::imagefiles;
 use crate::runtime::pricing::base_model;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
 use crate::util::{self, truthy, FileLock};
@@ -1074,7 +1075,7 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
             std::fs::copy(d.join(name), new.join(name)).map_err(io)?;
         }
     }
-    for name in ["images", "snapshots.git"] {
+    for name in ["images", imagefiles::DIRECTORY, "snapshots.git"] {
         if d.join(name).is_dir() {
             copy_dir(&d.join(name), &new.join(name)).map_err(io)?;
         }

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod calltrace;
 pub mod compaction;
 pub mod http;
+pub mod imagefiles;
 pub mod images;
 pub mod pricing;
 pub mod progress;

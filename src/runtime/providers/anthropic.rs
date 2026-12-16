@@ -10,12 +10,14 @@ use super::{
     IMAGE_REMOVED,
 };
 use crate::runtime::calltrace::mark_cache_points;
+use crate::runtime::imagefiles;
 use crate::runtime::images::image_mime;
 use crate::util::truthy;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::OnceLock;
 
 pub struct Anthropic;
@@ -228,34 +230,15 @@ impl Anthropic {
                 Some(r) if !r.is_empty() => r.to_string(),
                 _ => return unavailable("missing or invalid source and no local image path.".into()),
             };
-            if raw.contains('\0') {
-                return unavailable("local image path contains a NUL byte.".into());
-            }
-            let mut path = if let Some(rest) = raw.strip_prefix("~/") {
-                crate::util::home_dir().join(rest)
-            } else {
-                std::path::PathBuf::from(&raw)
-            };
-            if !path.is_absolute() {
-                path = std::path::Path::new(workdir).join(path);
-            }
-            // Pipes and devices can block a model call indefinitely; only regular files are attachments.
-            if !path.is_file() {
-                return unavailable(format!("'{raw}' does not exist or is not a regular file."));
-            }
-            let data = match std::fs::read(&path) {
+            let data = match imagefiles::local_data(&raw, Path::new(workdir), None, imagefiles::MAX_BYTES) {
                 Ok(d) => d,
-                Err(e) => return unavailable(format!("could not read '{raw}': {e}")),
+                Err(reason) => return unavailable(reason),
             };
-            let mime = image_mime(&data);
-            if mime.is_empty() {
-                return unavailable(format!("'{raw}' is not a supported PNG, JPEG, GIF or WEBP image."));
-            }
             let mut m = Map::new();
             m.insert("type".into(), json!("image"));
             m.insert(
                 "source".into(),
-                json!({"type": "base64", "media_type": mime,
+                json!({"type": "base64", "media_type": image_mime(&data),
                     "data": base64::engine::general_purpose::STANDARD.encode(&data)}),
             );
             if let Some(c) = cache {
@@ -302,8 +285,8 @@ impl Anthropic {
             MAX_TOKENS
         });
         let workdir = cfg.get("workdir").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("/app");
-        let messages =
-            Anthropic::materialize_images(&Anthropic::joined_results(Anthropic::sendable(req.items)), workdir);
+        let items = imagefiles::outgoing(req.items, super::ANTHROPIC, req.home);
+        let messages = Anthropic::materialize_images(&Anthropic::joined_results(Anthropic::sendable(&items)), workdir);
         let system = takes_system(model);
         // A system message must precede an assistant message or end the list; one that does not, and every one on a
         // model that takes none, goes as user text on the wire. The transcript keeps it as it is.
@@ -820,6 +803,7 @@ mod tests {
             items: &items,
             tools: &[],
             session_id: "s",
+            home: Path::new("/nonexistent"),
             request_ends: &mut ends,
             no_stream_options: &mut nso,
         };
@@ -859,6 +843,7 @@ mod tests {
             items: &items,
             tools: &[],
             session_id: "s",
+            home: Path::new("/nonexistent"),
             request_ends: &mut ends,
             no_stream_options: &mut nso,
         };
