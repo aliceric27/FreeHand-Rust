@@ -115,6 +115,14 @@ pub fn services() -> &'static [Service] {
                 Some("anthropic/claude-opus-5.5")
             ),
             svc!(
+                "aimlapi",
+                "AI/ML API",
+                CHAT,
+                Some("AIMLAPI_API_KEY"),
+                Some("https://api.aimlapi.com/v1"),
+                Some("anthropic/claude-opus-5.5")
+            ),
+            svc!(
                 "gemini",
                 "Google Gemini",
                 CHAT,

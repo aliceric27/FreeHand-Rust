@@ -24,6 +24,7 @@ pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
     ("openai", "OpenAI", RESPONSES, "OPENAI_API_KEY"),
     ("anthropic", "Anthropic", ANTHROPIC, "ANTHROPIC_API_KEY"),
     ("openrouter", "OpenRouter", CHAT, "OPENROUTER_API_KEY"),
+    ("aimlapi", "AI/ML API", CHAT, "AIMLAPI_API_KEY"),
     ("gemini", "Google Gemini", CHAT, "GEMINI_API_KEY"),
     ("deepseek", "DeepSeek", CHAT, "DEEPSEEK_API_KEY"),
     ("kimi", "Moonshot Kimi", CHAT, "MOONSHOT_API_KEY"),

@@ -910,3 +910,47 @@ fn listing_models_at_another_address_does_not_send_the_openai_key() {
     let sent: Vec<Option<&str>> = reqs.iter().map(|r| r.header("authorization")).collect();
     assert_eq!(sent, [None, Some(&*format!("Bearer {KEY}"))]);
 }
+
+#[test]
+fn the_aimlapi_preset_signs_in_with_its_own_key_and_address() {
+    // Upstream #253: an OpenAI-compatible service listed next to OpenRouter.
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let login = |args: &[&str]| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .arg("login")
+            .args(args)
+            .env("FREEHAND_HOME", home.path())
+            .env_remove("AIMLAPI_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"aimlapi-key-never-shown\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();
+        assert!(!said.contains("aimlapi-key-never-shown"), "{said}");
+        said
+    };
+    let settings = || saved_config(home.path());
+    assert!(login(&["aimlapi"]).contains("New sessions use AI/ML API"));
+    assert_eq!(settings()["provider"], "openai-chat");
+    assert_eq!(settings()["api_base"], "https://api.aimlapi.com/v1");
+    assert_eq!(settings()["api_key_env"], "AIMLAPI_API_KEY");
+    assert_eq!(settings()["model"], "anthropic/claude-opus-5.5");
+
+    // another service is already the default: it stays, unless --default is passed
+    std::fs::remove_file(home.path().join("config.json")).unwrap();
+    std::fs::write(home.path().join("auth.json"), r#"{"api_keys": {"OPENAI_API_KEY": "sk-made-up"}}"#).unwrap();
+    assert!(login(&["aimlapi"]).contains("freehand login aimlapi --default"));
+    assert!(!home.path().join("config.json").exists() || settings()["provider"] != "openai-chat");
+    login(&["aimlapi", "--default"]);
+    assert_eq!(settings()["api_base"], "https://api.aimlapi.com/v1");
+
+    let names: Vec<&str> = freehand::session::services().iter().map(|s| s.name).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name);
+    assert_eq!(at("aimlapi"), at("openrouter").map(|i| i + 1));
+}

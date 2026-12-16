@@ -978,7 +978,7 @@ impl App {
                     .selected_text(RichText::new("Choose…").font(theme::font(13.0)))
                     .width(190.0)
                     .show_ui(ui, |ui| {
-                        for (i, s) in KEY_SERVICES.iter().enumerate().skip(COMMON_SERVICES) {
+                        for (i, s) in KEY_SERVICES.iter().enumerate().filter(|(i, _)| !is_common(*i)) {
                             if ui.selectable_label(false, s.1).clicked() {
                                 pick = Some(i);
                             }
@@ -1053,8 +1053,12 @@ impl App {
     }
 }
 
-/// How many of KEY_SERVICES are always listed in the settings; the rest are under "More services".
-const COMMON_SERVICES: usize = 5;
+/// The KEY_SERVICES always listed in the settings; the rest are under "More services".
+const COMMON_SERVICES: &[&str] = &["openai", "anthropic", "openrouter", "gemini", "deepseek"];
+
+fn is_common(i: usize) -> bool {
+    COMMON_SERVICES.contains(&KEY_SERVICES[i].0)
+}
 
 #[derive(Debug, PartialEq)]
 enum KeyState {
@@ -1079,8 +1083,8 @@ fn key_state(env: &str, saved: &HashSet<String>, env_set: impl Fn(&str) -> bool)
 /// The services the settings list, as indexes into KEY_SERVICES: the common ones, then every other one that has a
 /// key, then the one whose key is being typed.
 fn listed_services(open: Option<usize>, has_key: impl Fn(usize) -> bool) -> Vec<usize> {
-    let mut list: Vec<usize> = (0..COMMON_SERVICES).collect();
-    list.extend((COMMON_SERVICES..KEY_SERVICES.len()).filter(|i| has_key(*i)));
+    let (mut list, others): (Vec<usize>, Vec<usize>) = (0..KEY_SERVICES.len()).partition(|i| is_common(*i));
+    list.extend(others.into_iter().filter(|i| has_key(*i)));
     if let Some(i) = open.filter(|i| !list.contains(i)) {
         list.push(i);
     }
