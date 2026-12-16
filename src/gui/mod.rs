@@ -446,7 +446,8 @@ impl App {
                     let fold_id = Id::unique(("folded", &key));
                     let folded = query.is_empty() && ui.ctx().data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
                     let here = g.path.is_some() && g.path == shown_cwd;
-                    match project_head(ui, g, folded, here, gi, p) {
+                    let sign = if folded { folded_sign(g, &busy, &self.unread) } else { None };
+                    match project_head(ui, g, folded, here, sign, gi, p) {
                         Some(HeadClick::Toggle) => {
                             ui.ctx().data_mut(|d| d.insert_temp(fold_id, !folded));
                         }
@@ -1201,8 +1202,43 @@ fn section_head(ui: &mut Ui, text: &str, p: &Palette) -> bool {
     add
 }
 
+/// What a folded group says about its rows, which are out of sight: (working, tooltip). Working takes priority over
+/// finished but unread.
+fn folded_sign(g: &store::Project, busy: &HashSet<PathBuf>, unread: &HashSet<PathBuf>) -> Option<(bool, String)> {
+    let count = |set: &HashSet<PathBuf>| g.sessions.iter().filter(|r| set.contains(&r.dir)).count();
+    let plural = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
+    match (count(busy), count(unread)) {
+        (0, 0) => None,
+        (0, fresh) => Some((false, format!("{} finished since you last looked", plural(fresh)))),
+        (working, _) => Some((true, format!("{} working", plural(working)))),
+    }
+}
+
+/// The dot of a conversation at work, or of one that finished unseen.
+fn activity_dot(ui: &Ui, at: egui::Pos2, radius: f32, working: bool, p: &Palette) {
+    let color = if working {
+        // the logo's colours flowing through the dot
+        let t = ui.input(|i| i.time) as f32;
+        let k = (t / 2.6).fract() * (theme::SPECTRUM.len() - 1) as f32;
+        let (a, b) = (k.floor() as usize, (k.floor() as usize + 1).min(theme::SPECTRUM.len() - 1));
+        ui.ctx().request_repaint_after(Duration::from_millis(60));
+        theme::SPECTRUM[a].lerp_to_gamma(theme::SPECTRUM[b], k.fract())
+    } else {
+        p.ok
+    };
+    ui.painter().circle_filled(at, radius, color);
+}
+
 /// A project's line (`.proj-head`): its folder and name; on hover, a new conversation and a menu.
-fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, i: usize, p: &Palette) -> Option<HeadClick> {
+fn project_head(
+    ui: &mut Ui,
+    g: &store::Project,
+    folded: bool,
+    here: bool,
+    sign: Option<(bool, String)>,
+    i: usize,
+    p: &Palette,
+) -> Option<HeadClick> {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     let hot = r.hovered() || ui.rect_contains_pointer(rect);
     if hot {
@@ -1227,7 +1263,14 @@ fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, i: us
         )
     };
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let name_end = rect.left() + 25.0 + galley.size().x;
     ui.painter().galley(egui::pos2(rect.left() + 25.0, cy - galley.size().y / 2.0), galley, color);
+    if let Some((working, text)) = sign {
+        let at = egui::pos2(name_end + 10.0, cy);
+        activity_dot(ui, at, 4.0, working, p);
+        let around = Rect::from_center_size(at, egui::vec2(14.0, 14.0));
+        ui.interact(around, r.id.with("sign"), Sense::hover()).on_hover_text(text);
+    }
     let mut out = None;
     if hot && g.path.is_some() {
         let mut tools = ui.new_child(
@@ -1275,16 +1318,8 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
     }
     let cy = rect.center().y;
     let dot = egui::pos2(rect.left() + 12.5, cy);
-    if s.busy {
-        // the logo's colours flowing through the dot
-        let t = ui.input(|i| i.time) as f32;
-        let k = (t / 2.6).fract() * (theme::SPECTRUM.len() - 1) as f32;
-        let (a, b) = (k.floor() as usize, (k.floor() as usize + 1).min(theme::SPECTRUM.len() - 1));
-        let color = theme::SPECTRUM[a].lerp_to_gamma(theme::SPECTRUM[b], k.fract());
-        ui.painter().circle_filled(dot, 4.5, color);
-        ui.ctx().request_repaint_after(Duration::from_millis(60));
-    } else if s.unread {
-        ui.painter().circle_filled(dot, 4.5, p.ok);
+    if s.busy || s.unread {
+        activity_dot(ui, dot, 4.5, s.busy, p);
     } else if s.draft {
         icons::paint(ui, Rect::from_center_size(dot, egui::vec2(12.0, 12.0)), "pencil", 12.0, p.muted);
     }
@@ -1632,6 +1667,19 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| height = ui.scope(|ui| add(ui)).response.rect.height());
         out.textures_delta.clear(); // no renderer takes the font texture here
         height
+    }
+
+    #[test]
+    fn a_folded_group_says_what_its_hidden_conversations_do() {
+        let row = |name: &str| store::Row { dir: name.into(), title: String::new(), asked: 0.0, pinned: false };
+        let sessions = ["a", "b", "c"].map(row).to_vec();
+        let g = store::Project { path: None, name: "Conversations".into(), sessions, missing: false };
+        let set = |names: &[&str]| names.iter().map(PathBuf::from).collect::<HashSet<_>>();
+        let sign = |busy: &[&str], unread: &[&str]| folded_sign(&g, &set(busy), &set(unread));
+        assert_eq!(sign(&[], &["elsewhere"]), None);
+        assert_eq!(sign(&["a", "b"], &["c"]), Some((true, "2 conversations working".into())));
+        assert_eq!(sign(&["a"], &[]), Some((true, "1 conversation working".into())));
+        assert_eq!(sign(&[], &["c"]), Some((false, "1 conversation finished since you last looked".into())));
     }
 
     #[test]
