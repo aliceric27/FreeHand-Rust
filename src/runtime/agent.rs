@@ -2174,6 +2174,10 @@ because waiting does not start a server"),
     /// Advisory lock per session directory so two processes (CLI and another interface) cannot corrupt one session.
     fn session_lock(&self) -> Result<FileLock, TurnError> {
         match FileLock::try_exclusive(&self.state_dir.join("session.lock"))? {
+            #[cfg(windows)]
+            Some(_) if self.h.join(".trashed-at").try_exists()? => {
+                Err(TurnError::SessionBusy("session is being moved to trash".into()))
+            }
             Some(l) => Ok(l),
             None => Err(TurnError::SessionBusy(format!(
                 "session {} is already running in another Freehand process",

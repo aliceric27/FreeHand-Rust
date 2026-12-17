@@ -1127,7 +1127,13 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
         target = target.with_file_name(format!("{name}-{}", util::now() as i64));
     }
     std::fs::write(d.join(TRASHED_AT), b"").map_err(|e| e.to_string())?;
-    std::fs::rename(d, &target).map_err(|e| e.to_string())?;
+    // Windows cannot move a directory with an open child. The marker blocks new turns after unlock.
+    #[cfg(windows)]
+    drop(_lock);
+    if let Err(error) = std::fs::rename(d, &target) {
+        let _ = std::fs::remove_file(d.join(TRASHED_AT));
+        return Err(error.to_string());
+    }
     Ok(target)
 }
 
