@@ -231,8 +231,13 @@ impl<W: Write + Send> JsonEvents<W> {
 }
 
 pub fn is_tty(fd: i32) -> bool {
-    // SAFETY: isatty only reads the descriptor's state.
-    unsafe { libc::isatty(fd) == 1 }
+    use std::io::IsTerminal;
+    match fd {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => false,
+    }
 }
 
 /// A linear terminal log of the agent's events.

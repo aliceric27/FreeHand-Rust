@@ -846,20 +846,19 @@ pub fn short_place(path: &str, home: Option<&str>, room: usize) -> String {
 
 /// Save the input history, the last *keep* entries. What was typed can hold a secret, so the file is the owner's
 /// alone (rustyline made it so too), and an older file that others could read is made private.
+#[cfg(windows)]
 pub fn write_history(path: &std::path::Path, entries: &[String], keep: usize) -> io::Result<()> {
-    #[cfg(unix)]
+    crate::runtime::auth::write_private(path, &save_history(entries, keep))
+}
+
+#[cfg(unix)]
+pub fn write_history(path: &std::path::Path, entries: &[String], keep: usize) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut f = options.write(true).create(true).truncate(true).open(path)?;
-    #[cfg(unix)]
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    #[cfg(windows)]
-    crate::runtime::auth::private_file(path)?;
     f.write_all(save_history(entries, keep).as_bytes())
 }
 
@@ -887,11 +886,13 @@ pub struct Screen {
 impl Screen {
     pub fn open() -> io::Result<Screen> {
         terminal::enable_raw_mode()?;
-        let mut out = io::stdout();
-        queue!(out, event::EnableBracketedPaste)?;
-        out.flush()?;
-        let floor = cursor::position().ok().map(|(col, row)| if col > 0 { row + 1 } else { row });
-        Ok(Screen { out, row: 0, floor })
+        // Construct the guard first so even a failed terminal write restores console input.
+        let mut screen = Screen { out: io::stdout(), row: 0, floor: None };
+        #[cfg(unix)]
+        queue!(screen.out, event::EnableBracketedPaste)?;
+        screen.out.flush()?;
+        screen.floor = cursor::position().ok().map(|(col, row)| if col > 0 { row + 1 } else { row });
+        Ok(screen)
     }
 
     pub fn width(&self) -> usize {
@@ -962,6 +963,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = queue!(self.out, event::DisableBracketedPaste);
         let _ = self.out.flush();
         let _ = terminal::disable_raw_mode();

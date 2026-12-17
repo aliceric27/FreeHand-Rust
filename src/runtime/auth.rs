@@ -26,6 +26,8 @@ use std::time::Duration;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::write_private;
+#[cfg(windows)]
 pub use windows::{home, private_file};
 
 pub const AGENT_NAME: &str = "Freehand";
@@ -507,6 +509,10 @@ impl Drop for Callback {
 
 /// Open a URL in the person's browser.
 pub fn open_browser(url: &str) {
+    #[cfg(windows)]
+    let opener =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("explorer.exe");
+    #[cfg(unix)]
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener)
         .arg(url)

@@ -17,8 +17,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME,
+    GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 fn new_job() -> io::Result<OwnedHandle> {
@@ -105,4 +105,85 @@ pub(super) fn run(agent: &mut Agent, mut command: Command, mut output: File, tim
         copied?;
     }
     waited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+    fn cmd(script: &str) -> Command {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/d", "/s", "/c"]).raw_arg(script);
+        command
+    }
+
+    #[test]
+    fn captures_both_streams_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new(dir.path()).unwrap();
+        let path = agent.out_path(0);
+        let command = cmd("echo first & echo second 1>&2 & exit /b 7");
+        let result = run(&mut agent, command, File::create(&path).unwrap(), Duration::from_secs(10)).unwrap();
+        assert!(matches!(result, Waited::Exited(status) if status.code() == Some(7)));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    fn slow_shell(dir: &std::path::Path) -> Command {
+        let mut command = cmd(r#"""%TEST_EXE%" --exact --ignored runtime::agent::windows::tests::descendant""#);
+        command.env("TEST_EXE", std::env::current_exe().unwrap()).env("FH_TEST_PID_FILE", dir.join("pid"));
+        command
+    }
+
+    #[test]
+    fn timeout_stops_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new(dir.path()).unwrap();
+        let output = File::create(agent.out_path(0)).unwrap();
+        let result = run(&mut agent, slow_shell(dir.path()), output, Duration::from_millis(250)).unwrap();
+        assert!(matches!(result, Waited::TimedOut(_)));
+    }
+
+    #[test]
+    fn cancel_kills_shell_and_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut agent = Agent::new(dir.path()).unwrap();
+        let shared = agent.shared.clone();
+        let output = File::create(agent.out_path(0)).unwrap();
+        let command = slow_shell(dir.path());
+        let cancel = std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.parse().ok()) {
+                    // SAFETY: hold a synchronization handle across cancellation to avoid testing a reused PID.
+                    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                    assert!(!raw.is_null());
+                    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+                    shared.cancel();
+                    return process;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            shared.cancel();
+            panic!("descendant did not start");
+        });
+        let result = run(&mut agent, command, output, Duration::from_secs(15)).unwrap();
+        let process = cancel.join().unwrap();
+        assert!(matches!(result, Waited::Cancelled));
+        // SAFETY: the handle remains live for the entire wait.
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 2000) }, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    #[ignore = "run only as a child of the test shell"]
+    fn descendant() {
+        if let Some(path) = std::env::var_os("FH_TEST_PID_FILE") {
+            std::fs::write(path, std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    }
 }
