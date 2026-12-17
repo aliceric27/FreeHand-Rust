@@ -519,6 +519,21 @@ fn read_secret(prompt: &str) -> std::io::Result<String> {
     }
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    let (handle, old) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Console::{GetConsoleMode, SetConsoleMode, ENABLE_ECHO_INPUT};
+        let handle = stdin.as_raw_handle();
+        let mut mode = 0;
+        // Fail closed rather than reading a visible credential if the console rejects the change.
+        unsafe {
+            if GetConsoleMode(handle, &mut mode) == 0 || SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        (handle, mode)
+    };
+    #[cfg(unix)]
     // SAFETY: termios calls on stdin's descriptor; the old settings are restored before returning.
     let old = unsafe {
         let mut t: libc::termios = std::mem::zeroed();
@@ -530,6 +545,11 @@ fn read_secret(prompt: &str) -> std::io::Result<String> {
     };
     let mut line = String::new();
     let r = stdin.lock().read_line(&mut line);
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleMode(handle, old);
+    }
+    #[cfg(unix)]
     unsafe {
         libc::tcsetattr(0, libc::TCSANOW, &old);
     }

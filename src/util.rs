@@ -86,7 +86,7 @@ pub fn append_line(path: &Path, line: &str) -> io::Result<()> {
     f.write_all(b"\n")
 }
 
-/// An advisory `flock` held until dropped.
+/// An exclusive lock held until dropped.
 pub struct FileLock {
     file: File,
 }
@@ -102,13 +102,23 @@ impl FileLock {
     /// Wait for the lock.
     pub fn exclusive(path: &Path) -> io::Result<FileLock> {
         let file = Self::open(path)?;
+        #[cfg(unix)]
         flock(&file, libc::LOCK_EX)?;
+        #[cfg(windows)]
+        file.lock()?;
         Ok(FileLock { file })
     }
 
     /// The lock now, or None when another process holds it.
     pub fn try_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
         let file = Self::open(path)?;
+        #[cfg(windows)]
+        match file.try_lock() {
+            Ok(()) => Ok(Some(FileLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+        #[cfg(unix)]
         match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(()) => Ok(Some(FileLock { file })),
             Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(None),
@@ -119,10 +129,14 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = flock(&self.file, libc::LOCK_UN);
+        #[cfg(windows)]
+        let _ = self.file.unlock();
     }
 }
 
+#[cfg(unix)]
 fn flock(file: &File, op: libc::c_int) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: flock on a file descriptor this File owns.
@@ -142,12 +156,35 @@ pub fn strftime_utc(fmt: &str) -> String {
     chrono::Utc::now().format(fmt).to_string()
 }
 
-/// The text of `$HOME`, or "/" when unset.
+/// Respect HOME when set, including in Git Bash; otherwise use the Windows user profile.
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = home.filter(|p| !p.as_os_str().is_empty()).or_else(std::env::home_dir);
+    home.unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR))
 }
 
 /// Look up a program on PATH, like `shutil.which`.
+#[cfg(windows)]
+pub fn which(name: &str) -> Option<PathBuf> {
+    let extensions =
+        std::env::var("PATHEXT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    let extensions = extensions.split(';').filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\', ':']));
+    let lower = name.to_ascii_lowercase();
+    let explicit = lower.ends_with(".exe") || extensions.clone().any(|ext| lower.ends_with(&ext.to_ascii_lowercase()));
+    let find = |path: PathBuf| {
+        if explicit {
+            return path.is_file().then_some(path);
+        }
+        extensions.clone().map(|ext| path.with_added_extension(&ext[1..])).find(|p| p.is_file())
+    };
+    if Path::new(name).components().count() > 1 {
+        return find(PathBuf::from(name));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(name)).find_map(find)
+}
+
+#[cfg(unix)]
 pub fn which(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH")?;
@@ -212,13 +249,25 @@ mod tests {
         assert_eq!(String::from_utf8(raw).unwrap(), "{\n \"a\": \"é\",\n \"b\": [\n  1\n ]\n}\n");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn which_resolves_an_explicit_program_with_or_without_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("test-tool.exe");
+        fs::write(&exe, []).unwrap();
+        for name in ["test-tool", "test-tool.exe"] {
+            let found = which(dir.path().join(name).to_str().unwrap()).unwrap();
+            assert_eq!(found.canonicalize().unwrap(), exe.canonicalize().unwrap());
+        }
+    }
+
     #[test]
     fn try_lock_reports_a_held_lock() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("l.lock");
         let first = FileLock::try_exclusive(&p).unwrap();
         assert!(first.is_some());
-        // flock locks are per open file description: a second open in this process is refused while held.
+        // A second open in this process is refused while held.
         assert!(FileLock::try_exclusive(&p).unwrap().is_none());
         drop(first);
         assert!(FileLock::try_exclusive(&p).unwrap().is_some());

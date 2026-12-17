@@ -847,12 +847,19 @@ pub fn short_place(path: &str, home: Option<&str>, room: usize) -> String {
 /// Save the input history, the last *keep* entries. What was typed can hold a secret, so the file is the owner's
 /// alone (rustyline made it so too), and an older file that others could read is made private.
 pub fn write_history(path: &std::path::Path, entries: &[String], keep: usize) -> io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut f = options.write(true).create(true).truncate(true).open(path)?;
+    #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(windows)]
+    crate::runtime::auth::private_file(path)?;
     f.write_all(save_history(entries, keep).as_bytes())
 }
 
@@ -1457,6 +1464,7 @@ mod tests {
 
     /// What a person typed can hold a secret: the history is the owner's alone, as rustyline kept it, even when an
     /// older file was readable by others.
+    #[cfg(unix)]
     #[test]
     fn the_history_file_is_readable_only_by_its_owner() {
         use std::os::unix::fs::PermissionsExt;

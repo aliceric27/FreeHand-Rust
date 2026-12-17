@@ -1,0 +1,44 @@
+name: Windows CLI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      FREEHAND_SHELL: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default 1.95.0-x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Native CLI tests (offline model fixtures)
+        run: cargo test --locked --no-default-features --lib --test agent_flow --no-fail-fast -- --test-threads=1
+      - name: PowerShell fallback
+        env:
+          FREEHAND_SHELL: powershell
+        run: cargo test --locked --no-default-features --lib shell::tests
+      - run: cargo build --locked --release --no-default-features --bin freehand
+      - name: Smoke test and package
+        run: |
+          $exe = 'target/release/freehand.exe'
+          & $exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $exe --help
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive -Path $exe,LICENSE,WINDOWS.md -DestinationPath Freehand-Windows-x64.zip
+          $sha = (Get-FileHash Freehand-Windows-x64.zip).Hash.ToLower()
+          "$sha  Freehand-Windows-x64.zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cli
+          path: |
+            Freehand-Windows-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error

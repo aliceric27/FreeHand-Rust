@@ -31,13 +31,19 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+mod windows;
 
 /// The upstream (Python) version this port follows. It goes where Python writes its version: `meta.json`, the
 /// User-Agent, the JSON events.
@@ -188,15 +194,23 @@ pub fn default_config() -> Map<String, Value> {
 
 /// The one tool, bash. Its description names the account commands run as (root in most task containers).
 pub fn tool_specs(user: &str) -> Vec<Value> {
+    #[cfg(unix)]
+    let description = format!(
+        "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr \
+        and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job \
+        that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+    );
+    #[cfg(windows)]
+    let description = format!(
+        "Run a command using {} as {user} in the workdir from config.json. Returns combined stdout+stderr and the \
+        exit code. The process tree is killed after timeout_s seconds (default from config.json). Background \
+        processes are stopped when the shell exits.",
+        crate::shell::description()
+    );
     vec![json!({
         "type": "function",
         "name": "bash",
-        "description": format!(
-            "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr \
-                and the \
-    exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should \
-    keep \
-    running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."),
+        "description": description,
         "parameters": {
             "type": "object",
             "properties": {
@@ -1965,36 +1979,50 @@ because waiting does not start a server"),
         let mut env = shellenv::filter_env(&env, self.cfg.get("shell_environment_policy"));
         env.insert("FREEHAND_SESSION".into(), self.h.to_string_lossy().into_owned());
         let t1 = Instant::now();
-        let shell = util::which("bash").or_else(|| util::which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
+        #[cfg(unix)]
+        let mut command = {
+            let shell = util::which("bash").or_else(|| util::which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
+            let mut command = Command::new(shell);
+            command.arg("-lc").arg(&cmd);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = crate::shell::command(&cmd);
         let mut f = std::fs::File::create(&outfile)?;
         f.write_all(format!("$ {cmd}\n").as_bytes())?;
         f.flush()?;
-        let mut command = Command::new(&shell);
-        command
-            .arg("-lc")
-            .arg(&cmd)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(f.try_clone()?)
-            .stderr(f)
-            .env_clear()
-            .envs(&env);
-        // SAFETY: setsid in the child before exec: the command gets its own session and process group, so the
-        // person's Ctrl-C does not reach it and a timeout can kill the whole group.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let mut child = command.spawn()?;
-        let (status, killed) = match self.wait_command(&mut child, Duration::from_secs(timeout as u64))? {
+        command.current_dir(&cwd).stdin(Stdio::null()).env_clear().envs(&env);
+        let limit = Duration::from_secs(timeout as u64);
+        #[cfg(unix)]
+        let waited = {
+            command.stdout(f.try_clone()?).stderr(f);
+            // SAFETY: setsid is async-signal-safe and isolates the group from the person's Ctrl-C.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn()?;
+            let group = child.id() as i32;
+            self.wait_command(&mut child, limit, || {
+                // SAFETY: signalling the process group this command leads.
+                unsafe {
+                    libc::killpg(group, libc::SIGKILL);
+                }
+            })?
+        };
+        #[cfg(windows)]
+        let waited = windows::run(self, command, f, limit)?;
+        let (status, killed) = match waited {
             Waited::Exited(status) => (status, false),
             Waited::TimedOut(status) => (status, true),
             Waited::Cancelled => return Err(TurnError::Cancelled), // the output is not shown to the model
         };
-        use std::os::unix::process::ExitStatusExt;
+        #[cfg(unix)]
         let rc: i64 = status.code().map(i64::from).or_else(|| status.signal().map(|s| -(s as i64))).unwrap_or(-1);
+        #[cfg(windows)]
+        let rc = i64::from(status.code().unwrap_or(-1));
         let dur = t1.elapsed().as_secs_f64();
         let size = std::fs::metadata(&outfile)?.len();
         let mut raw = vec![];
@@ -2032,16 +2060,9 @@ because waiting does not start a server"),
         Ok(if shown.trim().is_empty() { tail } else { format!("{}\n{tail}", shown.trim_end_matches('\n')) })
     }
 
-    /// Wait for a command, keeping the prompt cache warm meanwhile. A cancel or the timeout kills its process group.
-    fn wait_command(&mut self, child: &mut Child, timeout: Duration) -> std::io::Result<Waited> {
+    /// Wait for a command, keeping the prompt cache warm meanwhile. Cancel and timeout kill the whole tree.
+    fn wait_command(&mut self, child: &mut Child, timeout: Duration, kill: impl FnOnce()) -> std::io::Result<Waited> {
         let deadline = Instant::now() + timeout;
-        let group = child.id() as i32;
-        let kill = || {
-            // SAFETY: signalling the process group this command leads.
-            unsafe {
-                libc::killpg(group, libc::SIGKILL);
-            }
-        };
         let mut refresher = self.refresher();
         let ended = loop {
             if let Some(status) = child.try_wait()? {

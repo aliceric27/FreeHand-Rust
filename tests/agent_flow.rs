@@ -819,6 +819,7 @@ fn a_turn_stopped_before_it_began_keeps_what_another_window_did() {
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_message_stopped_on_the_command_line_is_tidied_once() {
     let home = setup();

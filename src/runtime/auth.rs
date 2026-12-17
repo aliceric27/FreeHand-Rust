@@ -2,7 +2,7 @@
 //!
 //! The first sign-in registers this app with `client_id=dynamic_agent_client`; OpenAI returns an issued client ID
 //! bound to the user and workspace, which every later sign-in and refresh uses. Credentials live in
-//! $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with mode 0600, in the same format as the
+//! $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with owner-only access, like the
 //! Python Freehand, so both read one sign-in. Tokens are never logged or printed.
 
 use super::http::{self, HttpError};
@@ -11,13 +11,22 @@ use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::Duration;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{home, private_file};
 
 pub const AGENT_NAME: &str = "Freehand";
 pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
@@ -61,6 +70,7 @@ impl std::fmt::Display for AuthError {
 /// Everything under it (sessions, transcripts, traces, logs) is written with the default umask, so the directory
 /// itself is what keeps other local accounts out. A home created or left wider by an older version is tightened the
 /// first time this process uses it.
+#[cfg(unix)]
 pub fn home() -> PathBuf {
     static PRIVATE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     let path = match std::env::var("FREEHAND_HOME") {
@@ -73,6 +83,7 @@ pub fn home() -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn make_private(path: &Path) -> std::io::Result<()> {
     if !path.is_dir() {
         if let Some(parent) = path.parent() {
@@ -149,8 +160,12 @@ impl Store {
     }
 
     pub fn load(&self) -> Map<String, Value> {
-        let mut data = match util::read_json(&self.path) {
-            Ok(Value::Object(m)) => m,
+        #[cfg(unix)]
+        let value = util::read_json(&self.path).ok();
+        #[cfg(windows)]
+        let value = windows::read_private(&self.path).ok().and_then(|text| serde_json::from_str(&text).ok());
+        let mut data = match value {
+            Some(Value::Object(m)) => m,
             _ => Map::new(),
         };
         data.entry("active").or_insert(Value::Null);
@@ -160,6 +175,12 @@ impl Store {
         data
     }
 
+    #[cfg(windows)]
+    fn write_private(&self, path: &Path, text: &str) -> std::io::Result<()> {
+        windows::write_private(path, text)
+    }
+
+    #[cfg(unix)]
     fn write_private(&self, path: &Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
@@ -183,7 +204,11 @@ impl Store {
     /// Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in.
     pub fn host_id(&self) -> std::io::Result<String> {
         let path = self.root.join("host_id");
-        if let Ok(v) = std::fs::read_to_string(&path) {
+        #[cfg(unix)]
+        let existing = std::fs::read_to_string(&path);
+        #[cfg(windows)]
+        let existing = windows::read_private(&path);
+        if let Ok(v) = existing {
             let v = v.trim();
             if v.starts_with("urn:uuid:") {
                 return Ok(v.to_string());
@@ -221,8 +246,12 @@ impl Store {
     }
 
     fn locked(&self) -> std::io::Result<FileLock> {
+        #[cfg(unix)]
         std::fs::create_dir_all(&self.root)?;
-        FileLock::exclusive(&self.root.join("auth.lock"))
+        let path = self.root.join("auth.lock");
+        #[cfg(windows)]
+        windows::prepare(&path)?;
+        FileLock::exclusive(&path)
     }
 
     /// Save a key under `name`, or remove it with None. Returns whether anything changed.
@@ -707,11 +736,25 @@ mod tests {
         let store = Store::new(Some(dir.path()));
         assert!(store.set_api_key("OPENAI_API_KEY", Some("sk-1")).unwrap());
         assert_eq!(store.api_keys()["OPENAI_API_KEY"], "sk-1");
-        let mode = std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(store.set_api_key("OPENAI_API_KEY", None).unwrap());
         assert!(!store.set_api_key("OPENAI_API_KEY", None).unwrap());
         assert!(store.api_keys().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentials_must_not_be_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path()));
+        let other = dir.path().join("other");
+        std::fs::write(&other, r#"{"active":"other"}"#).unwrap();
+        std::fs::hard_link(&other, &store.path).unwrap();
+        assert!(store.load()["active"].is_null());
+        assert!(store.save(&Map::new()).is_err());
+        assert!(private_file(&store.path).is_err());
+        assert!(private_file(dir.path()).is_err());
     }
 
     #[test]

@@ -196,7 +196,7 @@ impl Repl {
         let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
         let provider = self.agent.provider.name();
         let extra = if provider == crate::runtime::providers::RESPONSES { vec![] } else { vec![provider.to_string()] };
-        let home = std::env::var("HOME").ok();
+        let home = std::env::home_dir().map(|p| p.to_string_lossy().into_owned());
         let lines = [
             tui::about_line(&parts, &extra, room),
             tui::short_place(&self.cwd.to_string_lossy(), home.as_deref(), room),
@@ -311,12 +311,15 @@ impl Repl {
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .unwrap_or_else(|| self.cwd.clone());
-        let out = Command::new("bash")
-            .arg("-lc")
-            .arg(command)
-            .current_dir(&workdir)
-            .stdin(std::process::Stdio::null())
-            .output();
+        #[cfg(windows)]
+        let mut shell = crate::shell::command(command);
+        #[cfg(unix)]
+        let mut shell = {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-lc", command]);
+            cmd
+        };
+        let out = shell.current_dir(&workdir).stdin(std::process::Stdio::null()).output();
         let (rc, output) = match out {
             Ok(o) => (
                 o.status.code().unwrap_or(-1),
@@ -492,8 +495,17 @@ impl Repl {
 
     /// /context: the model's editable transcript in $EDITOR; the edit is adopted before the next call.
     fn edit_context(&mut self) {
-        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| {
+            if cfg!(windows) {
+                "notepad.exe".into()
+            } else {
+                "vi".into()
+            }
+        });
         let path = self.dir.join("transcript.json");
+        #[cfg(windows)]
+        let status = Command::new(&editor).arg(&path).status();
+        #[cfg(unix)]
         let status = Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).status();
         if let Err(e) = status {
             self.renderer.lock().unwrap().error(&format!("cannot start {editor}: {e}"));

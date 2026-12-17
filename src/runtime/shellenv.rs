@@ -21,7 +21,35 @@ pub const CORE_ENV: &[&str] = &[
     "FREEHAND_HOME",
     "FREEHAND_SESSION",
 ];
+#[cfg(windows)]
+const WINDOWS_CORE_ENV: &[&str] = &[
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PSMODULEPATH",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
 pub const DEFAULT_ENV_EXCLUDES: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*"];
+
+fn is_core(key: &str) -> bool {
+    #[cfg(windows)]
+    return CORE_ENV.iter().chain(WINDOWS_CORE_ENV).any(|k| k.eq_ignore_ascii_case(key));
+    #[cfg(unix)]
+    CORE_ENV.contains(&key)
+}
 
 /// `fnmatch.fnmatchcase`: `*`, `?`, `[seq]` and `[!seq]`.
 pub fn fnmatch(name: &str, pat: &str) -> bool {
@@ -79,9 +107,7 @@ pub fn filter_env(env: &BTreeMap<String, String>, policy: Option<&Value>) -> BTr
     let inherit = policy.get("inherit").and_then(Value::as_str).unwrap_or("all").to_lowercase();
     let mut out: BTreeMap<String, String> = match inherit.as_str() {
         "none" => BTreeMap::new(),
-        "core" => {
-            env.iter().filter(|(k, _)| CORE_ENV.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
-        }
+        "core" => env.iter().filter(|(k, _)| is_core(k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
         _ => env.clone(),
     };
     let ignore_defaults = policy.get("ignore_default_excludes").cloned().unwrap_or(Value::Bool(true));
@@ -101,6 +127,10 @@ pub fn filter_env(env: &BTreeMap<String, String>, policy: Option<&Value>) -> BTr
     }
     if let Some(set) = policy.get("set").and_then(Value::as_object) {
         for (k, v) in set {
+            #[cfg(windows)]
+            if !v.is_null() {
+                out.retain(|name, _| !name.eq_ignore_ascii_case(k));
+            }
             match v {
                 Value::Null => {}
                 Value::String(s) => {
@@ -154,6 +184,18 @@ mod tests {
         assert_eq!(out["X"], "1");
         let out = filter_env(&env(), Some(&json!({"include_only": ["p*"]})));
         assert_eq!(out.keys().cloned().collect::<Vec<_>>(), vec!["PATH"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn core_keeps_windows_shell_variables_regardless_of_case() {
+        let names = ["Path", "SystemRoot", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "AppData"];
+        let env = names.map(|k| (k.to_string(), "original".to_string())).into_iter().collect();
+        assert_eq!(filter_env(&env, Some(&json!({"inherit": "core"}))), env);
+        let policy = json!({"inherit": "core", "exclude": ["temp"], "set": {"PATH": "new"}});
+        let out = filter_env(&env, Some(&policy));
+        assert!(!out.contains_key("TEMP") && !out.contains_key("Path"));
+        assert_eq!(out["PATH"], "new");
     }
 
     #[test]

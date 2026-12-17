@@ -7,12 +7,12 @@ use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
+use std::collections::HashMap;
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+#[cfg(unix)]
+use std::{collections::VecDeque, ffi::OsString, os::unix::fs::DirBuilderExt, path::Component};
 
 pub const PREFIX: &str = "freehand-image:";
 pub const DIRECTORY: &str = "image-blobs";
@@ -76,9 +76,46 @@ fn file_url_path(url: &str) -> Result<String, Reason> {
     if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) || !path.starts_with('/') {
         return Err("not a local file URL.".into());
     }
-    unquote(path)
+    let path = unquote(path)?;
+    #[cfg(windows)]
+    {
+        // Decode first: escaped separators must not turn a local URL into a UNC or device path.
+        let path = if drive_prefix(&path[1..]) { &path[1..] } else { &path };
+        check_local_path(path)?;
+        Ok(path.to_owned())
+    }
+    #[cfg(unix)]
+    Ok(path)
 }
 
+#[cfg(windows)]
+fn drive_prefix(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+}
+
+#[cfg(windows)]
+fn check_local_path(path: &str) -> Result<(), Reason> {
+    // A drive-relative name uses the process's per-drive working directory, not the session's.
+    let rest = if drive_prefix(path) { &path[2..] } else { path };
+    if (drive_prefix(path) && !rest.starts_with(['/', '\\']))
+        || path.strip_prefix(['/', '\\']).is_some_and(|s| s.starts_with(['/', '\\']))
+        || rest.contains(':')
+    {
+        return Err("not a local file URL.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve(path: &Path) -> Result<PathBuf, Reason> {
+    // Canonicalize both sides of the containment check, including drive prefixes and junctions.
+    path.canonicalize().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => "image does not exist or is not a regular file.".into(),
+        _ => os_reason(e),
+    })
+}
+
+#[cfg(unix)]
 /// Python's `Path.resolve()`: absolute, without `..` and symbolic links. Unlike `canonicalize` it accepts a path that
 /// does not exist, so a missing image is reported as missing.
 fn resolve(path: &Path) -> Result<PathBuf, Reason> {
@@ -120,14 +157,20 @@ pub fn local_data(raw: &str, workdir: &Path, home: Option<&Path>, limit: u64) ->
     if raw.contains('\0') {
         return Err("local image path contains a NUL byte.".into());
     }
+    #[cfg(windows)]
+    check_local_path(&raw)?;
     let path = match raw.strip_prefix('~') {
         Some("") => util::home_dir(),
-        Some(rest) if rest.starts_with('/') => util::home_dir().join(rest.trim_start_matches('/')),
+        Some(rest) if rest.starts_with(std::path::is_separator) => {
+            util::home_dir().join(rest.trim_start_matches(std::path::is_separator))
+        }
         _ => workdir.join(&raw),
     };
     let path = resolve(&path)?;
-    let mut roots = vec![workdir.to_path_buf(), std::env::temp_dir(), PathBuf::from("/tmp")];
-    roots.extend(home.map(|h| h.join("images")).filter(|p| !p.is_symlink()));
+    let mut roots = vec![workdir.to_path_buf(), std::env::temp_dir()];
+    #[cfg(unix)]
+    roots.push(PathBuf::from("/tmp"));
+    roots.extend(home.map(|h| h.join("images")).filter(|p| !is_link(p)));
     let inside = |root: PathBuf| resolve(&root).is_ok_and(|r| path != r && path.starts_with(r));
     if !roots.into_iter().any(inside) {
         return Err("image is outside the working, attachment and temporary directories.".into());
@@ -135,13 +178,29 @@ pub fn local_data(raw: &str, workdir: &Path, home: Option<&Path>, limit: u64) ->
     read(&path, limit)
 }
 
+fn is_link(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions, like symlinks, can redirect a session's image directory.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        path.symlink_metadata().is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(unix)]
+    path.is_symlink()
+}
+
 fn store(home: &Path, data: &[u8]) -> Result<String, Reason> {
     let folder = home.join(DIRECTORY);
-    match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+    #[cfg(unix)]
+    let created = std::fs::DirBuilder::new().mode(0o700).create(&folder);
+    #[cfg(windows)]
+    let created = std::fs::create_dir(&folder);
+    match created {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists || !folder.is_dir() => return Err(os_reason(e)),
         _ => {}
     }
-    if folder.is_symlink() {
+    if is_link(&folder) {
         return Err("invalid image storage directory.".into());
     }
     let digest = util::sha_hex(data);
@@ -267,6 +326,8 @@ pub fn capture(items: &[Value], provider: &str, cfg: &Map<String, Value>, home: 
     let limit = cap.map_or(MAX_BYTES, |n| MAX_BYTES.min(n as u64));
     replace(items, provider, &mut |url| {
         let local = url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+        #[cfg(windows)]
+        let local = local || drive_prefix(url);
         if !local && scheme.is_match(url) {
             return Ok(None);
         }
@@ -285,7 +346,7 @@ pub fn outgoing<'a>(items: &'a [Value], provider: &str, home: &Path) -> Cow<'a, 
         let folder = home.join(DIRECTORY);
         let path = folder.join(digest);
         let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-        if digest.len() != 64 || !digest.bytes().all(hex) || folder.is_symlink() || path.is_symlink() {
+        if digest.len() != 64 || !digest.bytes().all(hex) || is_link(&folder) || is_link(&path) {
             return Err("invalid image snapshot.".into());
         }
         let data = read(&path, MAX_BYTES)?;
@@ -317,10 +378,29 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn drive_paths_and_local_urls_are_captured_but_network_paths_are_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("a b.png");
+        std::fs::write(&path, PNG).unwrap();
+        let uri = url::Url::from_file_path(&path).unwrap();
+        let raw = path.to_str().unwrap();
+        for url in [raw, &raw.replace('\\', "/"), uri.as_str()] {
+            let items = [json!({"role": "user", "content": [{"type": "image", "path": url}]})];
+            let result = capture(&items, "openai-chat", &Map::new(), home.path()).unwrap();
+            assert_eq!(result[0]["content"][0]["image_url"]["url"], format!("{PREFIX}{}", util::sha_hex(PNG)));
+        }
+        for bad in ["file:////host/share/a.png", "file://localhost/%5chost/share/a.png", "file:///C:relative.png"] {
+            assert!(file_url_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn links_and_dots_do_not_lead_out_of_the_allowed_folders() {
         // not under the temporary directory, which is allowed itself
-        let base = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let (work, home) = (base.path().join("work"), base.path().join("home"));
         std::fs::create_dir_all(home.join("images")).unwrap();
         std::fs::create_dir_all(&work).unwrap();

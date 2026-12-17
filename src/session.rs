@@ -1390,6 +1390,12 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     found
 }
 
+#[cfg(windows)]
+fn uname() -> (String, String, String) {
+    ("Windows".into(), String::new(), std::env::consts::ARCH.into())
+}
+
+#[cfg(unix)]
 fn uname() -> (String, String, String) {
     // SAFETY: uname fills a zeroed struct of fixed-size C strings.
     unsafe {
@@ -1414,12 +1420,18 @@ pub fn environment(cwd: &Path) -> String {
     } else {
         format!("{system} {release}")
     };
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "sh".into());
-    let shell = Path::new(&shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(shell);
+    #[cfg(unix)]
+    let shell = {
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "sh".into());
+        Path::new(&shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(shell)
+    };
     let mut lines = vec![
         format!("cwd: {}", cwd.display()),
         format!("os: {os_name} ({machine})"),
+        #[cfg(unix)]
         format!("shell: {shell} (commands run in bash -lc)"),
+        #[cfg(windows)]
+        format!("shell: {}", crate::shell::description()),
         format!("date: {}", util::strftime_local("%Y-%m-%d")),
     ];
     if let Some(root) = git_root(cwd) {
@@ -1575,6 +1587,7 @@ mod tests {
         r
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open() {
         use std::os::unix::fs::PermissionsExt;

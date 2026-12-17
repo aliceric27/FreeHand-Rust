@@ -11,5 +11,7 @@ pub mod render;
 pub mod repl;
 pub mod runtime;
 pub mod session;
+#[cfg(windows)]
+pub mod shell;
 pub mod tui;
 pub mod util;

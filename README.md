@@ -13,6 +13,9 @@ not.
 
 ## Install
 
+**Windows x64:** [Download the native CLI](https://github.com/aliceric27/FreeHand-Rust/releases/latest)
+([Windows instructions](WINDOWS.md)). The Windows build shares the Unix terminal interface and excludes the GUI.
+
 On a Mac with Apple Silicon (macOS 13 or newer), with [Homebrew](https://brew.sh):
 
 ```bash
@@ -25,8 +28,7 @@ download the disk image from the [releases](https://github.com/shchahrykovich/Fr
 
 ## Build
 
-You need Rust 1.95 or newer. The port is built and tested on macOS. It targets Linux too, but no Linux build has
-been tested yet.
+You need Rust 1.95 or newer. For the Windows CLI, use `--no-default-features`.
 
 ```bash
 cargo build --release            # the program is target/release/freehand
