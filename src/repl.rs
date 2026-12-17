@@ -30,22 +30,31 @@ pub const HELP: &[(&str, &str)] = &[
     ("/quit", "leave (Ctrl-D or Ctrl-C twice also work)"),
 ];
 
+// Simple choices need no line editor. Let the console echo input without repainting on every key.
+fn prompt_line(prompt: &str) -> Option<String> {
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok()?;
+    let mut answer = String::new();
+    (std::io::stdin().read_line(&mut answer).ok()? > 0).then_some(answer)
+}
+
 /// The first time in a folder: whether the person trusts what is in it. None when they backed out.
 fn ask_trust(cwd: &Path) -> Option<bool> {
-    eprintln!("Do you trust the files in this folder?\n  {}", session::project_key(cwd));
+    let path = session::project_key(cwd);
+    #[cfg(windows)]
+    let path = tui::display_path(&path);
+    eprintln!("Do you trust the files in this folder?\n  {path}");
     eprintln!(
         "Either way, commands run with your permissions: Freehand has no sandbox. Use a container for code you do \
 not trust."
     );
     eprintln!("  y  Yes, I trust this folder (its AGENTS.md and project skills are loaded)");
     eprintln!("  n  No (its AGENTS.md and project skills are left out)");
-    let mut ed = rustyline::DefaultEditor::new().ok()?;
     loop {
-        match ed.readline("trust? [y/n] ") {
-            Ok(a) if a.trim().eq_ignore_ascii_case("y") => break set(cwd, true),
-            Ok(a) if a.trim().eq_ignore_ascii_case("n") => break set(cwd, false),
-            Ok(_) => continue,
-            Err(_) => return None,
+        match prompt_line("trust? [y/n] ")?.trim() {
+            "Y" | "y" => break set(cwd, true),
+            "N" | "n" => break set(cwd, false),
+            _ => continue,
         }
     }
 }
@@ -84,8 +93,7 @@ fn pick_session(cwd: &Path, wanted: Option<&str>, latest: bool) -> Option<PathBu
     for (i, s) in found.iter().take(20).enumerate() {
         eprintln!("{:>3}  {}", i + 1, session_row(s));
     }
-    let mut ed = rustyline::DefaultEditor::new().ok()?;
-    let answer = ed.readline("Resume which session? (number, Enter starts a new one) ").ok()?;
+    let answer = prompt_line("Resume which session? (number, Enter starts a new one) ")?;
     let n: usize = answer.trim().parse().ok()?;
     found.get(n.checked_sub(1)?).map(|s| s.path.clone())
 }
@@ -221,8 +229,13 @@ impl Repl {
 
     pub fn run(&mut self, first: Option<String>) -> i32 {
         if std::io::stdout().is_terminal() {
+            #[cfg(windows)]
+            let _ = crossterm::ansi_support::supports_ansi();
             // start on a clean page, as the Python Freehand: the shell commands before are gone, the welcome on top
             print!("\x1b[2J\x1b[3J\x1b[H");
+            if let Ok((w, h)) = crossterm::terminal::size() {
+                let _ = tui::animate_logo(w as usize, h as usize);
+            }
         }
         self.banner();
         let history = crate::runtime::auth::home().join("history.txt");
@@ -249,8 +262,10 @@ impl Repl {
             if text.is_empty() {
                 continue;
             }
-            if let Some(rest) = text.strip_prefix('!') {
-                self.shell(rest.trim());
+            if let Some(rest) = text.strip_prefix("!!") {
+                self.shell(rest.trim(), false);
+            } else if let Some(rest) = text.strip_prefix('!') {
+                self.shell(rest.trim(), true);
             } else if text.starts_with('/') {
                 match self.command(text) {
                     Flow::Quit => break,
@@ -275,7 +290,25 @@ impl Repl {
         record_message(&self.dir, at, text);
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
-        let result = self.agent.submit(&body, vec![], true);
+        let result = std::thread::scope(|scope| {
+            let (stop, wait) = std::sync::mpsc::channel::<()>();
+            let renderer = self.renderer.clone();
+            if std::io::stdout().is_terminal() {
+                scope.spawn(move || {
+                    let mut tick = 0;
+                    while wait
+                        .recv_timeout(std::time::Duration::from_millis(100))
+                        .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        renderer.lock().unwrap().working(tick);
+                        tick += 1;
+                    }
+                });
+            }
+            let result = self.agent.submit(&body, vec![], true);
+            drop(stop);
+            result
+        });
         self.renderer.lock().unwrap().close_line();
         match result {
             Ok((status, summary)) => {
@@ -300,10 +333,13 @@ impl Repl {
     }
 
     /// `!command`: run it here and share what it printed with the model.
-    fn shell(&mut self, command: &str) {
+    fn shell(&mut self, command: &str, share: bool) {
         if command.is_empty() {
+            self.say("!command shares output with the model · !!command runs locally only");
             return;
         }
+        let mark = if share { "!" } else { "!!" };
+        self.renderer.lock().unwrap().line("35", &format!(" {mark} {command}"));
         let workdir = self
             .agent
             .cfg
@@ -312,7 +348,7 @@ impl Repl {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.cwd.clone());
         #[cfg(windows)]
-        let mut shell = crate::shell::command(command);
+        let mut shell = crate::shell::interactive_command(command);
         #[cfg(unix)]
         let mut shell = {
             let mut cmd = Command::new("bash");
@@ -329,13 +365,15 @@ impl Repl {
         };
         {
             let mut r = self.renderer.lock().unwrap();
-            r.line("35", &format!(" ! {command}"));
             for l in output.lines().take(40) {
                 r.dim(&format!("   {l}"));
             }
             if rc != 0 {
                 r.warn(&format!("   exit {rc}"));
             }
+        }
+        if !share {
+            return;
         }
         let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
         match self.agent.add_user_context(&shared) {
@@ -368,6 +406,7 @@ impl Repl {
                     r.dim(&format!("  {c:<10} {about}"));
                 }
                 r.dim("  !command   run a command here and share its output with the model");
+                r.dim("  !!command  run locally without sharing or saving in input history");
             }
             "/new" | "/clear" => {
                 if session::trust(&self.cwd).is_none() && ask_trust(&self.cwd).is_none() {

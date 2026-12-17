@@ -341,7 +341,7 @@ impl Input {
                 if text.trim().is_empty() {
                     return Outcome::Edit;
                 }
-                if self.history.last() != Some(&text) {
+                if !text.trim_start().starts_with("!!") && self.history.last() != Some(&text) {
                     self.history.push(text.clone());
                 }
                 return Outcome::Submit(text);
@@ -558,21 +558,26 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
-    let rule = paint("2", &"─".repeat(width));
+    let mark = if input.text.starts_with("!!") { 2 } else { usize::from(input.text.starts_with('!')) };
+    let rule = paint(if mark > 0 { "35" } else { "2" }, &"─".repeat(width));
     let mut rows = vec![rule.clone()];
-    let (lines, (crow, ccol)) = wrap(&input.text, input.at, width - 3);
-    let prompt = paint("36;1", "› ");
+    let indent = (mark + 1).max(2);
+    let (lines, (crow, ccol)) = wrap(&input.text[mark..], input.at.saturating_sub(mark), width - indent - 1);
+    let prompt = if mark > 0 { paint("35;1", &format!("{} ", &input.text[..mark])) } else { paint("36;1", "› ") };
     if input.text.is_empty() {
         rows.push(prompt.clone() + &paint("2", &fit(PLACEHOLDER, width - 3)));
     } else {
         for (i, line) in lines.iter().enumerate() {
-            rows.push(if i == 0 { prompt.clone() } else { "  ".into() } + line);
+            rows.push(if i == 0 { prompt.clone() } else { " ".repeat(indent) } + line);
         }
     }
-    let cursor = (1 + crow, 2 + ccol);
+    let cursor = if input.at < mark { (1, input.at) } else { (1 + crow, indent + ccol) };
     rows.push(rule);
     if input.menu_visible() {
         rows.extend(menu_rows(input, width));
+    } else if mark > 0 {
+        let hint = if mark == 2 { "!! local only · not shared" } else { "! shell · output shared · !! local only" };
+        rows.push(paint("35", &fit(hint, width - 1)));
     } else if input.help {
         rows.extend(help_rows(width));
     } else {
@@ -768,14 +773,18 @@ fn rgb(code: &str, (r, g, b): (u8, u8, u8), text: &str) -> String {
     format!("\x1b[{code}38;2;{r};{g};{b}m{text}\x1b[0m")
 }
 
-fn mark_row(i: usize) -> String {
+fn mark_row(i: usize, progress: f64) -> String {
     let mut out = String::new();
     for (ch, at) in MARK[i].chars().zip(ALONG[i].chars()) {
         if ch == ' ' {
             out.push(' ');
         } else {
             let t = SCALE.find(at).unwrap_or(0) as f64 / (SCALE.len() - 1) as f64;
-            out += &rgb("", ramp(t), &ch.to_string());
+            if t <= progress {
+                out += &rgb("", ramp(t), &ch.to_string());
+            } else {
+                out.push(' ');
+            }
         }
     }
     out + &" ".repeat(MARK_WIDTH - MARK[i].chars().count())
@@ -792,13 +801,33 @@ pub fn banner_rows(version: &str, lines: &[String], width: usize) -> Vec<String>
     }
     (0..MARK.len().max(beside.len()))
         .map(|i| {
-            let drawing = if i < MARK.len() { mark_row(i) } else { " ".repeat(MARK_WIDTH) };
+            let drawing = if i < MARK.len() { mark_row(i, 1.0) } else { " ".repeat(MARK_WIDTH) };
             match beside.get(i).filter(|t| !t.is_empty()) {
                 Some(text) => format!("  {drawing}   {text}"),
                 None => format!("  {drawing}").trim_end().to_string(),
             }
         })
         .collect()
+}
+
+/// Draw only the logo on the cleared startup page, without scrolling the session text.
+pub fn animate_logo(width: usize, height: usize) -> io::Result<()> {
+    if width < MARK_WIDTH + 24 || height < MARK.len() + 2 || std::env::var_os("NO_COLOR").is_some() {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    for step in 0..10 {
+        let mut buf = Vec::new();
+        for i in 0..MARK.len() {
+            queue!(buf, cursor::MoveTo(2, i as u16))?;
+            write!(buf, "{}", mark_row(i, step as f64 / 10.0))?;
+        }
+        queue!(buf, cursor::MoveTo(0, 0))?;
+        out.write_all(&buf)?;
+        out.flush()?;
+        std::thread::sleep(Duration::from_millis(24));
+    }
+    Ok(())
 }
 
 /// The room beside the drawing for a line of the welcome.
@@ -821,8 +850,17 @@ pub fn about_line(parts: &[String], extra: &[String], room: usize) -> String {
 
 /// A folder that is too long keeps its end, which is what tells it apart.
 pub fn short_place(path: &str, home: Option<&str>, room: usize) -> String {
+    #[cfg(windows)]
+    let display = display_path(path);
+    #[cfg(windows)]
+    let path = display.as_str();
     let p = match home {
-        Some(h) if !h.is_empty() && (path == h || path.starts_with(&format!("{h}/"))) => {
+        Some(h)
+            if !h.is_empty()
+                && (path == h
+                    || path.starts_with(&format!("{h}{}", std::path::MAIN_SEPARATOR))
+                    || path.starts_with(&format!("{h}/"))) =>
+        {
             format!("~{}", &path[h.len()..])
         }
         _ => path.to_string(),
@@ -873,9 +911,67 @@ pub fn pinned(floor: u16, height: u16, need: u16) -> (u16, u16, u16) {
     (scroll, floor - scroll, height - need)
 }
 
+/// Presentation only: retain canonical paths for trust decisions and filesystem operations.
+#[cfg(any(windows, test))]
+pub fn display_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(drive) = path.strip_prefix(r"\\?\").filter(|s| s.as_bytes().get(1..3) == Some(b":\\")) {
+        return drive.to_owned();
+    }
+    path.to_owned()
+}
+
+#[derive(Default)]
+struct PaintCache {
+    geometry: (u16, u16, u16),
+    rows: Vec<String>,
+    cursor: Option<(u16, u16)>,
+}
+
+impl PaintCache {
+    fn update(&mut self, size: (u16, u16), floor: u16, frame: &Frame) -> io::Result<(u16, Vec<u8>)> {
+        let (width, height) = size;
+        let need = frame.rows.len().min(height as usize) as u16;
+        let (scroll, floor, first) = pinned(floor, height, need);
+        let geometry = (width, height, first);
+        let mut buf = Vec::new();
+        if scroll > 0 {
+            queue!(buf, cursor::MoveTo(0, height - 1))?;
+            buf.extend(std::iter::repeat_n(b'\n', scroll as usize));
+        }
+        if scroll > 0 || self.geometry != geometry {
+            queue!(buf, cursor::MoveTo(0, floor), terminal::Clear(terminal::ClearType::FromCursorDown))?;
+            self.rows.clear();
+            self.geometry = geometry;
+        }
+        let skip = frame.rows.len() - need as usize;
+        for (i, row) in frame.rows[skip..].iter().enumerate() {
+            if self.rows.get(i) == Some(row) {
+                continue;
+            }
+            queue!(buf, cursor::MoveTo(0, first + i as u16))?;
+            write!(buf, "{row}\x1b[K")?;
+            if i == self.rows.len() {
+                self.rows.push(row.clone());
+            } else {
+                self.rows[i].clone_from(row);
+            }
+        }
+        let pos = (frame.cursor.1 as u16, first + frame.cursor.0.saturating_sub(skip) as u16);
+        if !buf.is_empty() || self.cursor != Some(pos) {
+            queue!(buf, cursor::MoveTo(pos.0, pos.1))?;
+            self.cursor = Some(pos);
+        }
+        Ok((floor, buf))
+    }
+}
+
 /// The terminal in raw mode while a frame is shown. Dropping it gives the terminal back as it was.
 pub struct Screen {
     out: io::Stdout,
+    cache: PaintCache,
     /// The row of the frame the cursor is on: drawing again starts that many rows up (when not pinned).
     row: usize,
     /// The terminal row where the text above ends; the frame is pinned to the bottom below it. None when the
@@ -887,7 +983,7 @@ impl Screen {
     pub fn open() -> io::Result<Screen> {
         terminal::enable_raw_mode()?;
         // Construct the guard first so even a failed terminal write restores console input.
-        let mut screen = Screen { out: io::stdout(), row: 0, floor: None };
+        let mut screen = Screen { out: io::stdout(), row: 0, floor: None, cache: PaintCache::default() };
         #[cfg(unix)]
         queue!(screen.out, event::EnableBracketedPaste)?;
         screen.out.flush()?;
@@ -896,7 +992,8 @@ impl Screen {
     }
 
     pub fn width(&self) -> usize {
-        terminal::size().map(|(w, _)| w as usize).unwrap_or(80)
+        // Leave the last cell free: ConHost may immediately wrap and scroll when it is filled.
+        terminal::size().map(|(w, _)| w as usize).unwrap_or(80).saturating_sub(1)
     }
 
     fn top(&mut self) -> io::Result<()> {
@@ -926,22 +1023,14 @@ impl Screen {
             self.row = f.cursor.0;
             return self.out.flush();
         };
-        let height = terminal::size().map(|(_, h)| h).unwrap_or(24).max(1);
-        let need = f.rows.len().min(height as usize) as u16;
-        let (scroll, floor, first) = pinned(floor, height, need);
-        if scroll > 0 {
-            // line feeds on the last row push the text above up, into the scrollback
-            queue!(self.out, cursor::MoveTo(0, height - 1))?;
-            write!(self.out, "{}", "\n".repeat(scroll as usize))?;
-        }
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        let (floor, buf) = self.cache.update((w, h.max(1)), floor, f)?;
         self.floor = Some(floor);
-        queue!(self.out, cursor::MoveTo(0, floor), terminal::Clear(terminal::ClearType::FromCursorDown))?;
-        queue!(self.out, cursor::MoveTo(0, first))?;
-        let shown = &f.rows[f.rows.len() - need as usize..];
-        write!(self.out, "{}", shown.join("\r\n"))?;
-        let row = (f.cursor.0 + need as usize).saturating_sub(f.rows.len());
-        queue!(self.out, cursor::MoveTo(f.cursor.1 as u16, first + row as u16))?;
-        self.out.flush()
+        if !buf.is_empty() {
+            self.out.write_all(&buf)?;
+            self.out.flush()?;
+        }
+        Ok(())
     }
 
     pub fn clear(&mut self) -> io::Result<()> {
@@ -984,8 +1073,8 @@ pub fn read_line(input: &mut Input, footer: &Footer) -> io::Result<Read> {
         let now = Instant::now();
         screen.draw(&input_frame(input, screen.width(), footer, now))?;
         let Some(key) = screen.key(input.next_wake(now))? else { continue };
-        if key == Key::Redraw && !input.help {
-            screen.clear()?;
+        if key == Key::Redraw {
+            screen.cache = PaintCache::default();
         }
         let outcome = input.handle(key, Instant::now());
         let done = match outcome {
@@ -997,7 +1086,9 @@ pub fn read_line(input: &mut Input, footer: &Footer) -> io::Result<Read> {
         screen.clear()?;
         drop(screen);
         if let Read::Line(text) = &done {
-            echo(text);
+            if !text.trim_start().starts_with('!') {
+                echo(text);
+            }
         }
         return Ok(done);
     }
@@ -1040,6 +1131,35 @@ mod tests {
 
     fn plain(s: &str) -> String {
         regex::Regex::new("\x1b\\[[0-9;]*m").unwrap().replace_all(s, "").into_owned()
+    }
+
+    #[test]
+    fn native_paths_and_shell_input() {
+        assert_eq!(display_path(r"\\?\F:\Downloads\測試"), r"F:\Downloads\測試");
+        assert_eq!(display_path(r"\\?\UNC\server\share"), r"\\server\share");
+        let mut input = Input::new(vec![]);
+        keys(&mut input, "!!echo 1");
+        let f = input_frame(&input, 80, &footer(), Instant::now());
+        assert_eq!(plain(&f.rows[1]), "!! echo 1");
+        assert_eq!(f.cursor, (1, 9));
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("!!echo 1".into()));
+        assert!(input.history.is_empty());
+    }
+
+    #[test]
+    fn digits_only_repaint_the_changed_row() {
+        let mut cache = PaintCache::default();
+        let mut input = Input::new(vec![]);
+        for digit in ["", "1", "2"] {
+            keys(&mut input, digit);
+            let f = input_frame(&input, 79, &footer(), Instant::now());
+            let (_, bytes) = cache.update((80, 24), 5, &f).unwrap();
+            if !digit.is_empty() {
+                let s = String::from_utf8(bytes).unwrap();
+                assert!(s.contains(digit) && !s.contains(['J', '─', '\n']));
+            }
+            assert!(cache.update((80, 24), 5, &f).unwrap().1.is_empty());
+        }
     }
 
     fn footer() -> Footer {

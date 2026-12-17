@@ -36,8 +36,26 @@ pub fn description() -> &'static str {
 }
 
 pub fn command(text: &str) -> Command {
-    let mut cmd = Command::new(interpreter());
-    if bash() {
+    build(interpreter(), text)
+}
+
+/// User-entered ! commands prefer native PowerShell; agent commands retain Git Bash compatibility.
+pub fn interactive_command(text: &str) -> Command {
+    if std::env::var_os("FREEHAND_SHELL").is_some() {
+        return command(text);
+    }
+    let programs = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    let pwsh = Path::new(&programs).join(r"PowerShell\7\pwsh.exe");
+    if pwsh.is_file() {
+        return build(&pwsh, text);
+    }
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    build(&Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"), text)
+}
+
+fn build(path: &Path, text: &str) -> Command {
+    let mut cmd = Command::new(path);
+    if path.file_name().is_some_and(|name| name == "bash.exe") {
         cmd.args(["-lc", text]);
     } else {
         let script = format!(
@@ -51,6 +69,15 @@ pub fn command(text: &str) -> Command {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bang_supports_powershell() {
+        if std::env::var_os("FREEHAND_SHELL").is_none() {
+            let out = super::interactive_command("Write-Output ('測試' + (1+2))").output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "測試3");
+        }
+    }
+
     #[test]
     fn shell_preserves_output_and_failure() {
         let output = super::command("echo fh-ok; exit 7").output().unwrap();

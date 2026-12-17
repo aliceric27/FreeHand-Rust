@@ -247,6 +247,7 @@ pub struct Renderer {
     /// Show reasoning summaries: "off", "titles" or "full".
     pub thinking: String,
     open: bool,
+    spinning: bool,
     in_reply: bool,
     /// The last model call streamed reply text.
     streamed: bool,
@@ -262,6 +263,7 @@ impl Renderer {
             color,
             thinking: "titles".into(),
             open: false,
+            spinning: false,
             in_reply: false,
             streamed: false,
             held: String::new(),
@@ -285,7 +287,22 @@ impl Renderer {
         }
     }
 
+    pub fn working(&mut self, tick: usize) {
+        if !self.color || self.open || self.in_reply || !self.held.is_empty() {
+            return;
+        }
+        let frame = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][tick % 10];
+        let _ = write!(self.out, "\r \x1b[36m{frame}\x1b[0m working");
+        let _ = self.out.flush();
+        self.spinning = true;
+    }
+
     pub fn close_line(&mut self) {
+        if self.spinning {
+            let _ = write!(self.out, "\r\x1b[K");
+            let _ = self.out.flush();
+            self.spinning = false;
+        }
         let held = clean(&std::mem::take(&mut self.held));
         if !held.is_empty() {
             let _ = write!(self.out, "{held}");
@@ -470,6 +487,18 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn spinner_yields_to_streaming_text() {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), true);
+        r.working(0);
+        r.working(1);
+        r.observe("stream", &json!({"event":"response.output_text.delta", "data":{"delta":"answer"}}));
+        r.working(2);
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains('⠋') && output.contains('⠙') && output.ends_with("\r\x1b[Kanswer"));
     }
 
     #[test]

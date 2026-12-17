@@ -16,6 +16,9 @@ IME and glyph widths depend on the terminal. For multiline input try Alt+Enter.
 The single tool keeps its `bash` API name. It prefers Git for Windows in `%ProgramFiles%\Git`, then PowerShell 7
 in `%ProgramFiles%\PowerShell\7`, then built-in Windows PowerShell. Set `$env:FREEHAND_SHELL` to `bash`, `pwsh`
 or `powershell` before launch to select one explicitly. Git Bash gives the closest match to Unix examples.
+For user commands, `!Get-Location` runs PowerShell 7 (or Windows PowerShell) and shares the result with the model.
+`!!Get-Location` runs without sharing or saving in Freehand input history. Both show output in the terminal.
+An explicit `FREEHAND_SHELL` overrides both user and agent commands. Each command runs in a fresh process.
 `/context` uses Notepad by default; `EDITOR` or `VISUAL` can name an editor executable without arguments.
 
 Sessions, history and credentials normally live in `%USERPROFILE%\.freehand`. Credentials use the shared JSON

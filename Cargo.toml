@@ -1,6 +1,6 @@
 [package]
 name = "freehand"
-version = "0.1.5-r4"
+version = "0.1.5-r5"
 edition = "2021"
 rust-version = "1.95"
 description = "An agent harness that leaves the decisions to the model, including what stays in its context (Rust port)."
