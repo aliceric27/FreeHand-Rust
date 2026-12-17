@@ -305,6 +305,51 @@ fn the_command_line_refuses_to_start_without_credentials() {
     );
 }
 
+// upstream f0e2395: deleting a session removes a link in Freehand's home, never what it points to
+#[cfg(unix)]
+#[test]
+fn deleting_a_session_never_follows_a_link_out_of_the_home() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let keep = |name: &str| {
+        let d = outside.path().join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("keep.txt"), "keep").unwrap();
+        d
+    };
+    let rm = |id: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .args(["sessions", "rm", id, "--yes"])
+            .env("FREEHAND_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let sessions = home.path().join("sessions");
+    let trace = home.path().join("trace");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&trace).unwrap();
+
+    // a session folder that is itself a link, and its trace folder too
+    symlink(keep("linked"), sessions.join("20260101-000000-aaaa")).unwrap();
+    symlink(keep("linked-trace"), trace.join("20260101-000000-aaaa")).unwrap();
+    let out = rm("20260101-000000-aaaa");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::symlink_metadata(sessions.join("20260101-000000-aaaa")).is_err(), "the link is gone");
+    assert!(std::fs::symlink_metadata(trace.join("20260101-000000-aaaa")).is_err(), "the trace link is gone");
+    assert!(outside.path().join("linked/keep.txt").is_file());
+    assert!(outside.path().join("linked-trace/keep.txt").is_file());
+
+    // a real session folder that holds a link to a folder outside
+    let real = sessions.join("20260101-000000-bbbb");
+    std::fs::create_dir_all(&real).unwrap();
+    symlink(keep("inner"), real.join("log")).unwrap();
+    let out = rm("20260101-000000-bbbb");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!real.exists());
+    assert!(outside.path().join("inner/keep.txt").is_file());
+}
+
 #[cfg(feature = "gui")]
 #[test]
 fn the_window_stops_before_opening_when_the_session_to_resume_is_unknown() {

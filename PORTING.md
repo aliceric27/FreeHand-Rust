@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `31462c92fb9125e97dcdfd32da294c522831ac06` (2026-12-15, version 0.1.5) |
+| Ported from commit | `f0e2395f46d07c3b55b51c285fd200db9df9979c` (2026-12-16, version 0.1.5) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 31462c9..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 31462c9 Upstream -- src/freehand/runtime`
+2. `git log --oneline f0e2395..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff f0e2395 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -78,6 +78,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
+| `src/freehand/safepath.py` (removal that never follows a link) | `std::fs::remove_dir_all` in `freehand sessions rm` ([src/cli.rs](src/cli.rs)) already removes a link itself and follows none inside the tree; the rest of `safepath` serves undo, `gc` and the workbench, which are not ported |
 | `tests/fakes.py`, `tests/fake_providers.py` | [tests/common/mod.rs](tests/common/mod.rs) (fake HTTP server) |
 
 ## What is ported
